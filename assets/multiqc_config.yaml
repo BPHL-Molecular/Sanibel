@@ -118,12 +118,13 @@ table_columns_visible:
 table_cond_formatting_rules:
   species_id_qc:
     pass:
-      - s_eq: "PASS"
+      - s_eq: "CONFIRMED"
     warn:
       - s_contains: "REVIEW"
       - s_eq: "No data"
     fail:
       - s_contains: "NO ID"
+      - s_contains: "INCONCLUSIVE"
 
   contamination_flag:
     pass:

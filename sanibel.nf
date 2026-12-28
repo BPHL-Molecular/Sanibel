@@ -246,7 +246,7 @@ workflow {
     )
     emm_typing(ch_clean_typed.filter     { meta, _r -> meta.species in ['Streptococcus_pyogenes', 'Streptococcus_dysgalactiae'] })
     seqsero2(ch_clean_typed.filter       { meta, _r -> meta.genus   == 'Salmonella' })
-    plasmidfinder(ch_clean_enriched)
+    ch_plasmidfinder = plasmidfinder(ch_clean_enriched)
     seroba(ch_clean_typed.filter         { meta, _r -> meta.species == 'Streptococcus_pneumoniae' })
     pasty(ch_assembly_typed.filter       { meta, _a -> meta.species == 'Pseudomonas_aeruginosa' })
     kaptive_ab(ch_assembly_typed.filter  { meta, _a -> meta.species == 'Acinetobacter_baumannii' }, 'ab')
@@ -286,6 +286,7 @@ workflow {
             def v = db.resolve('VERSION')
             v.exists() ? "downloaded ${v.readLines()[0]}" : 'not recorded, delete the 16S DB directory to refresh'
         },
+        ch_plasmidfinder.db_version.map { f -> f.text.trim() ?: 'not recorded' }.first().ifEmpty('not recorded'),
         channel.value(file("${projectDir}/assets/multiqc_config.yaml",         checkIfExists: true)),
         channel.value(file("${projectDir}/assets/sanibel_pipeline_logo_v2.png", checkIfExists: true)),
         channel.value(file("${projectDir}/assets/sanibel_report.css",           checkIfExists: true)),

@@ -1,4 +1,4 @@
-# Species identification
+| `Species not confirmed` | `species_id_qc` is neither `CONFIRMED` nor `REVIEW`, so there is no genus to compare against |# Species identification
 
 Sanibel identifies a sample by whole-genome average nucleotide identity (ANI). Mash, Kraken2 and
 16S BLAST nominate candidate species, Sanibel downloads reference genomes for every
@@ -83,8 +83,11 @@ skani saw.
 downloaded reference, sorts by ANI and takes the top hit. The species half of that reference's
 filename becomes `{id}_skani_species.txt`. A second file, `{id}_skani_confirmed.txt`, reads
 `yes` when the hit clears [**95% ANI and 50% aligned fraction**](../modules/skani.nf#L15-L16)
-and `no` when it does not. `skani dist` screens at roughly 80% ANI, so the named species is
-never worse than that. The species file is empty only when no reference survived the screen.
+and `no` when it does not. `skani dist` runs with its defaults, which drop a pair below
+approximately 80% ANI (`-s 80`, a k-mer sketch estimate rather than the final ANI) or at aligned
+fraction 15 or below (`--min-af 15`). The named species is therefore never far below 80% ANI, and
+the species file is empty only when no reference survived those two filters. One consequence:
+`NO ID (AF < 50%)` can only ever appear for an aligned fraction between 15 and 50.
 
 This is the identification for every genus except *Escherichia* and *Shigella*, which get
 one more step below. Everything downstream keys on it.
@@ -142,11 +145,20 @@ reference. The contamination anchor follows the resolved genus.
 
 A sample that fails the 95 / 50 test still carries skani's top hit as `meta.species`, so MLST,
 serotyping and PMGA run and the report shows whatever they found. The failure is expressed in
-`species_id_qc` and nowhere else. [`compute_id_qc`](../bin/summary_report.py#L199-L213) labels it
-`PASS` at 95% ANI or better, `REVIEW (borderline ANI)` from 94 up to 95, `NO ID (ANI < 95%)`
-below that, and `NO ID (align fraction < 50%)` whenever aligned fraction is under 50, which is
-checked first. A reader seeing a serotype or an ST on a `NO ID` row has the warning two cells
-to the left.
+`species_id_qc` and nowhere else. [`compute_id_qc`](../bin/summary_report.py#L199-L213) labels it:
+
+| `species_id_qc` | When |
+|------|------|
+| `CONFIRMED` | ANI 95 or better, aligned fraction 50 or better |
+| `REVIEW (borderline ANI)` | ANI from 94 up to 95 |
+| `REVIEW (E. coli/Shigella unresolved)` | the complex could not be resolved, see above |
+| `INCONCLUSIVE (ANI < 94%)` | a reference was named but sits below the review band |
+| `NO ID (AF < 50%)` | aligned fraction under 50, checked before ANI |
+| `NO ID (ANI < 80%)` | no reference reached skani's screen, so none was named |
+| `No data` | skani did not run |
+
+The value is `CONFIRMED`, not `PASS`, so the column cannot be mistaken for `assembly_qc`. A reader
+seeing a serotype or an ST on an `INCONCLUSIVE` or `NO ID` row has the warning two cells to the left.
 
 Two things are still withheld from an unconfirmed sample, because both can turn a soft
 uncertainty into a hard assertion:
@@ -192,7 +204,7 @@ genus. Genus pairs registered as synonyms are suppressed.
 | -------------------- | ------- |
 | `None` | no contig carries a full-length 16S of a foreign genus |
 | `Possible contamination: <genus> detected on contig <id>` | a full-length 16S of a foreign genus; fails `assembly_qc` |
-| `Species not confirmed` | `species_id_qc` is neither `PASS` nor `REVIEW`, so there is no genus to compare against |
+| `Species not confirmed` | `species_id_qc` is neither `CONFIRMED` nor `REVIEW`, so there is no genus to compare against |
 | `No data` | the 16S BLAST output is missing |
 
 ## Data flow

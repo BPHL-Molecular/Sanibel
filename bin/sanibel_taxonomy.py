@@ -8,6 +8,9 @@ from collections import namedtuple
 SKANI_MIN_ANI = 95.0
 SKANI_MIN_AF  = 50.0
 
+# skani dist -s default; it also drops aligned fraction <= 15, so a header-only result has two causes.
+SKANI_SCREEN_ANI = 80.0
+
 # Minimum identity/length for a 16S hit to count as a contamination candidate.
 CONTAM_PIDENT = 99.0
 CONTAM_LENGTH = 1400

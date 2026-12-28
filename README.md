@@ -173,9 +173,9 @@ Report values use a fixed vocabulary. A value is never blank, and only one of th
 
 For *N. meningitidis*, `serotype` ends with the MLST clonal complex in parentheses, such as `W (CC11)`. The complex comes from the `clonal_complex` column of the `neisseria` PubMLST profile table and is appended whenever the ST has one, so a sample with no serogroup reads `Not detected (CC11)`.
 
-A sample whose ID does not clear the ANI thresholds is still typed on skani's top hit, so MLST and serotyping results appear alongside a `species_id_qc` of `REVIEW` or `NO ID`. Two results are withheld: `contamination_flag`, and the AMRFinderPlus `-O` organism, which leaves `amr_point_mutations` reading `No data`.
+A sample whose ID does not clear the ANI thresholds is still typed on skani's top hit, so MLST and serotyping results appear alongside a `species_id_qc` of `REVIEW`, `INCONCLUSIVE` or `NO ID`. Two results are withheld: `contamination_flag`, and the AMRFinderPlus `-O` organism, which leaves `amr_point_mutations` reading `No data`.
 
-`contamination_flag` reads `Species not confirmed` when `species_id_qc` is `NO ID` or `No data`, because there is no genus to compare against. See [docs/species-id.md](docs/species-id.md#contamination-flag).
+`contamination_flag` reads `Species not confirmed` when `species_id_qc` is `INCONCLUSIVE`, `NO ID` or `No data`, because there is no genus to compare against. See [docs/species-id.md](docs/species-id.md#contamination-flag).
 
 `params.output/pipeline_info/` holds the Nextflow run record: `trace.txt`, `execution_report.html` and `timeline.html`.
 

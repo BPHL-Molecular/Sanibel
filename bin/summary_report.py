@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from sanibel_taxonomy import (
     genus_of, detect_contamination, extract_contam_candidates,
-    read_skani_rows, SKANI_MIN_ANI, SKANI_MIN_AF,
+    read_skani_rows, SKANI_MIN_ANI, SKANI_MIN_AF, SKANI_SCREEN_ANI,
 )
 
 
@@ -129,7 +129,7 @@ def skani_fields(rows, resolved_species):
     row = next((r for r in rows if r.species == resolved_species), None) if resolved_species else None
     row = row or (rows[0] if rows else None)
     if row is None:
-        return {'ani': 'ANI < 80%', 'confirmed_species': 'Inconclusive',
+        return {'ani': f'ANI < {SKANI_SCREEN_ANI:g}%', 'confirmed_species': 'No ID',
                 'align_fraction': NO_DATA, 'reference': NO_DATA}
     return {'ani': f'{row.ani:.3f}', 'confirmed_species': row.species or NO_DATA,
             'align_fraction': row.align_fraction, 'reference': row.reference or NO_DATA}
@@ -196,21 +196,21 @@ def parse_amrfinder(filepath, organism_path):
 
 # QC verdicts
 
-def compute_id_qc(sk, min_ani, min_af, review_ani):
+def compute_id_qc(sk, min_ani, min_af, review_ani, screen_ani):
     ani = sk.get('ani', NO_DATA)
     af  = sk.get('align_fraction', NO_DATA)
     try:
         ani_v = float(ani)
         af_v  = float(af)
     except (TypeError, ValueError):
-        return NO_DATA if ani == NO_DATA else f'NO ID (ANI < {min_ani:g}%)'
+        return NO_DATA if ani == NO_DATA else f'NO ID (ANI < {screen_ani:g}%)'
     if af_v < min_af:
-        return f'NO ID (align fraction < {min_af:g}%)'
+        return f'NO ID (AF < {min_af:g}%)'
     if ani_v >= min_ani:
-        return 'PASS'
+        return 'CONFIRMED'
     if ani_v >= review_ani:
         return 'REVIEW (borderline ANI)'
-    return f'NO ID (ANI < {min_ani:g}%)'
+    return f'INCONCLUSIVE (ANI < {review_ani:g}%)'
 
 
 def compute_assembly_qc(coverage, num_contigs, n50, min_cov, warn_contigs, fail_contigs, min_n50,
@@ -585,7 +585,7 @@ def main():
         skani_align_val  = sk['align_fraction']
         skani_ID_ref_val = sk['reference']
 
-        skani_genus  = genus_of(skani_ID_val) if skani_ID_val not in (NO_DATA, 'Inconclusive') else None
+        skani_genus  = genus_of(skani_ID_val) if skani_ID_val not in (NO_DATA, 'No ID') else None
 
         blast16s_path = f'{sid}_16s_blast.tsv'
 
@@ -619,14 +619,14 @@ def main():
                     serotype = result
                     break
 
-        species_id_qc = compute_id_qc(sk, SKANI_MIN_ANI, SKANI_MIN_AF, SP_REVIEW_ANI)
+        species_id_qc = compute_id_qc(sk, SKANI_MIN_ANI, SKANI_MIN_AF, SP_REVIEW_ANI, SKANI_SCREEN_ANI)
         in_complex = skani_ID_val == 'Escherichia_coli' or skani_genus == 'Shigella'
-        if species_id_qc == 'PASS' and in_complex and not resolved:
+        if species_id_qc == 'CONFIRMED' and in_complex and not resolved:
             species_id_qc = 'REVIEW (E. coli/Shigella unresolved)'
 
         if not os.path.isfile(blast16s_path):
             contamination_flag = NO_DATA
-        elif not skani_genus or not (species_id_qc == 'PASS' or species_id_qc.startswith('REVIEW')):
+        elif not skani_genus or not (species_id_qc == 'CONFIRMED' or species_id_qc.startswith('REVIEW')):
             contamination_flag = 'Species not confirmed'
         else:
             contamination_flag = detect_contamination(
