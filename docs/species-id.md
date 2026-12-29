@@ -59,16 +59,20 @@ Sanibel requests **5 RefSeq genomes per candidate** with NCBI `datasets` and the
 sketch representative when one is known, so a candidate yields six genomes if that representative
 was not already among the five. Genomes land in a per-sample directory as `species__accession.fna`.
 When the taxon lookup fails, the Mash representative and the NCBI reference genome are still tried.
-The download fails and is retried twice when no genome downloads for one of the top 3 candidates
-or for any candidate at all. After the last retry the sample is skipped: skani does not run, the
-species reads `Unknown` and `species_id_qc` reads `No data`. The genomes are not published, only a
-manifest of what skani saw.
+The task fails and is retried twice when no genome downloads for one of the top 3 candidates. On
+the last attempt a missing top-3 candidate is logged and skani runs on what did download. The
+sample is skipped only when no genome downloads at all: skani does not run, the species reads
+`Unknown` and `species_id_qc` reads `No data`. The genomes are not published, only a manifest of
+what skani saw.
 
 ## Confirming by ANI
 
-skani compares the assembly against every downloaded reference, sorts by ANI and takes the top
-hit. That reference names the species, and the sample is confirmed when the hit clears
-**95% ANI and 50% aligned fraction**.
+skani compares the assembly against every downloaded reference and takes the top hit. References
+at or above 50% aligned fraction rank first, then higher ANI, then higher aligned fraction, then
+name, so a short high-ANI alignment cannot outrank the real species and ties resolve the same way
+on every run. When no reference reaches 50% aligned fraction, the highest ANI wins. That reference
+names the species, and the sample is confirmed when the hit clears **95% ANI and 50% aligned
+fraction**.
 
 skani runs with its own defaults, which discard a reference below roughly 80% ANI or at aligned
 fraction 15 or below before any ANI is reported. The named species is therefore never far below
@@ -168,7 +172,8 @@ or `NO ID` sample is reported on skani's top hit regardless of what the vote say
 Contamination is reported once, in `sum_report.txt`. The best 16S hit per contig is kept, each
 clearing **99% identity over 1400 bp**, and the sample is flagged when any of those contigs
 carries a genus other than the skani-confirmed genus. Genus pairs registered as synonyms are
-suppressed.
+suppressed, including genera NCBI's 16S database still labels with a pre-reclassification name
+(for example *Bacillus* and *Cytobacillus*, *Clostridium* and *Clostridioides*).
 
 | `contamination_flag` | Meaning |
 | -------------------- | ------- |

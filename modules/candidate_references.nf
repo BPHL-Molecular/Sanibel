@@ -12,6 +12,7 @@ process candidate_references {
     script:
     def prefix = meta.id
     def n_refs = 5
+    def last_attempt = task.attempt > task.maxRetries
     """
     mkdir -p ${prefix}_references
     export REF_DIR="\$PWD/${prefix}_references"
@@ -109,8 +110,12 @@ process candidate_references {
         echo "candidate_references: no genomes downloaded for: \$(tr '\\n' ' ' < failed_candidates.txt)" >&2
         tail -n +2 ${candidate_pool} | head -3 | cut -f1 > top_candidates.txt
         if grep -qxF -f top_candidates.txt failed_candidates.txt; then
-            echo "candidate_references: a top-ranked candidate failed, failing the task so it retries" >&2
-            exit 1
+            if [ "${last_attempt}" = "true" ]; then
+                echo "candidate_references: a top-ranked candidate failed on the last attempt, continuing without it" >&2
+            else
+                echo "candidate_references: a top-ranked candidate failed, failing the task so it retries" >&2
+                exit 1
+            fi
         fi
     fi
 

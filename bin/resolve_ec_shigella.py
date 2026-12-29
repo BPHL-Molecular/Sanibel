@@ -29,7 +29,8 @@ def resolve_target(prediction):
         return 'Escherichia', None
     if 'shigella' in p:
         tokens = prediction.split()
-        named = f'{tokens[0]}_{tokens[1]}' if len(tokens) > 1 and tokens[1].islower() else None
+        named = (f'{tokens[0]}_{tokens[1]}'
+                 if len(tokens) > 1 and tokens[1].islower() and tokens[1] not in ('sp.', 'spp.') else None)
         return 'Shigella', named
     if 'eiec' in p:
         return 'Escherichia', None

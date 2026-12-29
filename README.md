@@ -38,6 +38,8 @@ Sanibel can run on any system with Nextflow and Apptainer installed, but is **st
 - **RAM:** 64 GB recommended; minimum 16 GB
 - **Disk:** ~10 GB per sample (input + output); ~8.5 GB for the Kraken2 database (if using minikraken or standard-8 Kraken2 databases)
 
+`sanibel.sh` requests 40 CPUs and 200 GB, which is the Florida BPHL HiPerGator allocation. Lower `--cpus-per-task` and `--mem` to match your system.
+
 > **Running locally with fewer CPUs:** Nextflow will still run but your machine will be oversubscribed during assembly. Each Unicycler job requests 10 CPUs by default, on a machine with fewer cores the OS will time-share threads and assembly will complete more slowly but will not fail. You can lower the `cpus` value for `unicycler` in `nextflow.config` to match your hardware.
 
 **Estimated runtime** (12 samples, 20 CPUs, HPC): ~2 hours total.
@@ -154,19 +156,26 @@ Sanibel is made possible thanks to the following tools:
 
 ### 📁 Output
 
-All results are written to `params.output/<sample_id>/`. Two summary files are written to `params.output/`:
+Per-sample results are written to `params.output/<sample_id>/`. Run-level files are written to `params.output/`:
 
 | File | Samples | Cols | Key fields |
 |------|---------|------|------------|
 | `sum_report.txt` | All | 27 | ID · species-ID QC · contamination flag · assembly QC · skani species/ANI/reference · Mash · Kraken2 · serotype · MLST scheme/ST · QC metrics (reads, coverage, assembly stats, GC, CDS) |
 | `amr_report.txt` | All | 5 | ID · carbapenemase target genes · AMR genes · point mutations · AMR subclasses |
+| `sanibel_report.html` | All | | Interactive MultiQC report of the same tables plus FastQC, QUAST and Prokka statistics |
+| `pipeline_info/` | | | Nextflow trace, execution report and timeline |
 
-Report values use a fixed vocabulary. A value is never blank and only one of these means the answer is negative:
+`carbapenemase_target` covers VIM, KPC, IMP, NDM and the OXA-48 family only. `None` does not exclude other carbapenemases, such as OXA-23, OXA-24 or OXA-58 in *Acinetobacter*; check `amr_genes` and `amr_subclass`.
+
+PlasmidFinder results are published only as `<sample_id>/plasmidfinder/<sample_id>_plasmidfinder.json`, not summarized in either report.
+
+Report values use a fixed vocabulary. A value is never blank and only `Not detected` means the answer is negative:
 
 | Value | Meaning |
 |------|---------|
 | `No data` | the tool did not run, or its output was missing or unreadable, is not a negative result |
 | `Not detected` | the tool ran and the locus is absent from the assembly |
+| `Not applicable` | no module exists for this species, so `serotype` was never attempted |
 
 ### 🤝 Contributing
 We welcome contributions to make Sanibel better! Feel free to open issues or submit pull requests to suggest any additional features or enhancements!
