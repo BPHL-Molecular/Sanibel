@@ -73,9 +73,11 @@ output: "/full/path/to/output"
 #kraken_db:  "/full/path/to/kraken2/database"
 ```
 
-> **Florida BPHL users:** only `input` and `output` need to be set.
+> **Florida BPHL users:** only `input` and `output` need to be set. The `kraken_db` path in `params.yaml` is pre-set. Skip this section entirely.
 
 > **Non-Florida BPHL users:** uncomment `kraken_db` by removing the leading `#` and set its path.
+
+For non-Florida BPHL users, a Kraken2 database must be downloaded before running the pipeline. These are available [here](https://benlangmead.github.io/aws-indexes/k2). Once downloaded, set the location path in the `params.yaml` file. We suggest using the Standard-8 for balanced sensititivy/accuracy and speed.
 
 #### 4. Configure sanibel.sh
 
@@ -85,14 +87,9 @@ Add your email address for job notifications and set `NXF_APPTAINER_CACHEDIR` to
 
 ```bash
 #SBATCH --mail-user=your@email.gov
+
 export NXF_APPTAINER_CACHEDIR=/path/to/apptainer/cache
 ```
-
-#### 5. Kraken2 Setup for Non-Florida-BPHL Users
-
-> **Florida BPHL users:** The `kraken_db` path in `params.yaml` is pre-set. Skip this section entirely.
-
-For non-Florida BPHL users, a Kraken2 database must be downloaded before running the pipeline. These are available [here](https://benlangmead.github.io/aws-indexes/k2). Once downloaded, set the location path in the `params.yaml` file. We suggest using the Standard-8 for balanced sensititivy/accuracy and speed.
 
 ### How to Run
 
@@ -164,22 +161,12 @@ All results are written to `params.output/<sample_id>/`. Two summary files are w
 | `sum_report.txt` | All | 27 | ID · species-ID QC · contamination flag · assembly QC · skani species/ANI/reference · Mash · Kraken2 · serotype · MLST scheme/ST · QC metrics (reads, coverage, assembly stats, GC, CDS) |
 | `amr_report.txt` | All | 5 | ID · carbapenemase target genes · AMR genes · point mutations · AMR subclasses |
 
-Report values use a fixed vocabulary. A value is never blank, and only one of these means the answer is negative:
+Report values use a fixed vocabulary. A value is never blank and only one of these means the answer is negative:
 
 | Value | Meaning |
 |------|---------|
 | `No data` | the tool did not run, or its output was missing or unreadable, is not a negative result |
 | `Not detected` | the tool ran and the locus is absent from the assembly |
-
-For *N. meningitidis*, `serotype` ends with the MLST clonal complex in parentheses, such as `W (CC11)`. The complex comes from the `clonal_complex` column of the `neisseria` PubMLST profile table and is appended whenever the ST has one, so a sample with no serogroup reads `Not detected (CC11)`.
-
-A sample whose ID does not clear the ANI thresholds is still typed on skani's top hit, so MLST and serotyping results appear alongside a `species_id_qc` of `REVIEW`, `INCONCLUSIVE` or `NO ID`. Two results are withheld: `contamination_flag`, and the AMRFinderPlus `-O` organism, which leaves `amr_point_mutations` reading `No data`.
-
-`contamination_flag` reads `Species not confirmed` when `species_id_qc` is `INCONCLUSIVE`, `NO ID` or `No data`, because there is no genus to compare against. See [docs/species-id.md](docs/species-id.md#contamination-flag).
-
-`params.output/pipeline_info/` holds the Nextflow run record: `trace.txt`, `execution_report.html` and `timeline.html`.
-
-The NCBI 16S rRNA BLAST database is downloaded once into `params.blast16s_db_dir` (default `db/16s_blastdb` under the launch directory) and reused by every later run. Its download date appears in the Software Versions table of `sanibel_report.html`. To refresh it, delete that directory before the next run.
 
 ### 🤝 Contributing
 We welcome contributions to make Sanibel better! Feel free to open issues or submit pull requests to suggest any additional features or enhancements!
