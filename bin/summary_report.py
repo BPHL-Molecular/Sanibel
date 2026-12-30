@@ -1,46 +1,53 @@
 #!/usr/bin/env python3
-"""
-summary_report.py — Build Sanibel summary reports from individual tool outputs.
-
-"""
+"""summary_report.py - Build Sanibel summary reports from individual tool outputs."""
 
 import argparse
 import csv
 import glob
 import json
 import os
+import re
 import sys
 
-
-NO_DATA = 'No data'
-
-# Helpers
-
-def normalize_le_value(val):
-    if not val:
-        return 'Not detected'
-    if val in ['Not found', 'not found']:
-        return 'Not detected'
-    if val.startswith('Allele not identified') or val.startswith('Peptide not found'):
-        return 'Not detected'
-    if val.startswith('Incomplete ORF') or val.startswith('incomplete ORF'):
-        return 'Not detected'
-    if val.startswith('New-BLASTonly') or val.startswith('New-PCR'):
-        return 'New allele'
-    return val
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from sanibel_taxonomy import (
+    genus_of, detect_contamination, extract_contam_candidates,
+    read_skani_rows, SKANI_MIN_ANI, SKANI_MIN_AF, SKANI_SCREEN_ANI,
+)
 
 
-def find_gene(gene_dict, gene_name):
-    for key, value in gene_dict.items():
-        if value.get('Gene_name') == gene_name:
-            return value
-    for key, value in gene_dict.items():
-        if key == gene_name or f"({gene_name})" in key or key.startswith(gene_name + ' '):
-            return value
-    return None
+NO_DATA    = 'No data' # tool did not run, or its output was missing or unreadable
+NOT_FOUND  = 'Not detected' # tool ran and the locus is absent from the assembly
+NOT_APPLICABLE = 'Not applicable' # no module exists for this species
+
+# Mirrors the typing module filters in sanibel.nf
+SEROTYPED_SPECIES = {
+    'Legionella_pneumophila', 'Escherichia_coli', 'Streptococcus_pyogenes',
+    'Streptococcus_dysgalactiae', 'Streptococcus_pneumoniae', 'Pseudomonas_aeruginosa',
+    'Acinetobacter_baumannii', 'Vibrio_parahaemolyticus', 'Listeria_monocytogenes',
+    'Klebsiella_pneumoniae', 'Klebsiella_quasipneumoniae', 'Klebsiella_variicola',
+    'Klebsiella_quasivariicola', 'Klebsiella_africana',
+}
+SEROTYPED_GENERA = {'Shigella', 'Salmonella'}
+
+SP_REVIEW_ANI   = 94.0
+QC_MIN_COVERAGE = 40.0
+QC_WARN_CONTIGS = 200
+QC_FAIL_CONTIGS = 500
+QC_MIN_N50      = 15000
 
 
-# Per-file parsers
+def _species_key(skani_species):
+    return (skani_species or '').strip().replace(' ', '_').lower()
+
+
+def pmga_serotyped(skani_species):
+    return _species_key(skani_species).startswith(('neisseria_meningitidis', 'haemophilus_influenzae'))
+
+
+def cc_reported(skani_species):
+    return _species_key(skani_species).startswith('neisseria_meningitidis')
+
 
 def parse_assembly_stats(filepath):
     with open(filepath) as f:
@@ -50,12 +57,12 @@ def parse_assembly_stats(filepath):
         'species':        fields[1],
         'mash_distance':  fields[2],
         'accession':      fields[3],
-        'num_contigs':    fields[5],
-        'longest_contig': fields[6],
-        'n50':            fields[7],
-        'l50':            fields[8],
-        'total_length':   fields[9],
-        'gc_content':     fields[10],
+        'num_contigs':    fields[4],
+        'longest_contig': fields[5],
+        'n50':            fields[6],
+        'l50':            fields[7],
+        'total_length':   fields[8],
+        'gc_content':     fields[9],
     }
 
 
@@ -81,72 +88,178 @@ def parse_prokka_txt(filepath):
     return NO_DATA
 
 
-def parse_mlst(filepath, neisseria_txt=None, hinfluenzae_txt=None):
-    scheme = st = cc = ''
+def parse_mlst(filepath):
+    scheme = st = NO_DATA
     with open(filepath) as f:
         for line in f:
             out = line.strip().split()
             if len(out) >= 3:
                 scheme = out[1]
                 st     = out[2]
-                cc     = ''
+                if scheme == 'not_run':
+                    return {'scheme': NO_DATA, 'st': NO_DATA, 'cc': NO_DATA}
                 if scheme in ('-', '') :
-                    scheme = 'Not detected'
+                    scheme = NOT_FOUND
                 if st in ('-', ''):
-                    st = 'Not detected'
-                if scheme == 'neisseria' and neisseria_txt and os.path.isfile(neisseria_txt):
-                    try:
-                        with open(neisseria_txt) as tbl:
-                            for row in tbl:
-                                cols = row.strip().split('\t')
-                                if cols[0] == st:
-                                    cc = cols[8] if len(cols) >= 9 else 'NA'
-                                    break
-                    except Exception:
-                        pass
-                elif scheme == 'hinfluenzae' and hinfluenzae_txt and os.path.isfile(hinfluenzae_txt):
-                    try:
-                        with open(hinfluenzae_txt) as tbl:
-                            for row in tbl:
-                                cols = row.strip().split('\t')
-                                if cols[0] == st:
-                                    cc = cols[8] if len(cols) >= 9 else 'NA'
-                                    break
-                    except Exception:
-                        pass
+                    st = NOT_FOUND
             break
+    cc = _read_text(filepath.replace('.mlst', '_mlst_cc.txt')) or NO_DATA
     return {'scheme': scheme, 'st': st, 'cc': cc}
 
 
+def format_clonal_complex(cc):
+    m = re.fullmatch(r'ST-([\d/]+) complex', cc)
+    return f"CC{m.group(1)}" if m else cc
+
+
 def parse_kraken_report(filepath):
+    best_reads, best = -1, {'percent': NO_DATA, 'species': NO_DATA}
     with open(filepath) as f:
         for line in f:
             parts = line.strip().split('\t')
             if len(parts) >= 6 and parts[3] == 'S':
-                return {'percent': parts[0].strip(), 'species': parts[5].strip()}
-    return {'percent': NO_DATA, 'species': NO_DATA}
+                try:
+                    reads = int(parts[1])
+                except ValueError:
+                    continue
+                if reads > best_reads:
+                    best_reads, best = reads, {'percent': parts[0].strip(), 'species': parts[5].strip()}
+    return best
 
 
-def parse_pmga(filepath):
-    result = {'species': '', 'prediction': '', 'serotype_notes': '-'}
+def parse_pmga_prediction(filepath):
     try:
-        if os.path.getsize(filepath) > 0:
-            with open(filepath) as f:
-                lines = f.readlines()
-            if len(lines) > 1:
-                data = lines[1].strip().split('\t')
-                result['species']        = data[1] if len(data) > 1 else ''
-                result['prediction']     = data[2] if len(data) > 2 else ''
-                result['serotype_notes'] = data[4] if len(data) > 4 else '-'
+        with open(filepath) as f:
+            lines = f.readlines()
+        if len(lines) > 1:
+            data = lines[1].strip().split('\t')
+            return data[2] if len(data) > 2 else ''
     except Exception as e:
         print(f"Warning: Could not parse PMGA file {filepath}: {e}", file=sys.stderr)
-    return result
+    return ''
 
 
-# Per-file parsers — species-specific
+SKANI_NO_DATA = {'ani': NO_DATA, 'confirmed_species': NO_DATA, 'align_fraction': NO_DATA, 'reference': NO_DATA}
 
-def get_ecoli_serotype(sample_dir, sample_id):
-    ecoli_json = os.path.join(sample_dir, 'serotypefinder', 'data.json')
+
+def skani_fields(rows, resolved_species):
+    row = next((r for r in rows if r.species == resolved_species), None) if resolved_species else None
+    row = row or (rows[0] if rows else None)
+    if row is None:
+        return {'ani': f'ANI < {SKANI_SCREEN_ANI:g}%', 'confirmed_species': 'No ID',
+                'align_fraction': NO_DATA, 'reference': NO_DATA}
+    return {'ani': f'{row.ani:.3f}', 'confirmed_species': row.species or NO_DATA,
+            'align_fraction': row.align_fraction, 'reference': row.reference or NO_DATA}
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+OXA48_CARBAPENEMASES = [
+    48, 54, 162, 181, 199, 204, 232, 244, 245, 252, 370, 416, 436, 438, 439, 484, 505,
+    514, 515, 517, 519, 535, 538, 547, 788, 894, 1038, 1039, 1205, 1207,
+]
+
+CARBAPENEMASE_TARGETS = [
+    r'blaVIM(-\d+\w*)?',
+    r'blaKPC(-\d+\w*)?',
+    r'blaIMP(-\d+\w*)?',
+    r'blaOXA-48_fam',
+    r'blaOXA-(' + '|'.join(str(n) for n in OXA48_CARBAPENEMASES) + ')',
+    r'blaNDM(-\d+\w*)?',
+]
+
+
+def carbapenemase_target_genes(genes):
+    hits = [g for pattern in CARBAPENEMASE_TARGETS
+            for g in genes if re.fullmatch(pattern, g, re.IGNORECASE)]
+    return ', '.join(hits) or 'None'
+
+
+def _amr_field(row, *names):
+    for n in names:
+        val = row.get(n)
+        if val is not None:
+            return val.strip()
+    return ''
+
+
+def parse_amrfinder(filepath, organism_path):
+    if not os.path.isfile(filepath):
+        return None
+    genes, mutations, subclasses = set(), set(), set()
+    with open(filepath, newline='') as f:
+        for row in csv.DictReader(f, delimiter='\t'):
+            if _amr_field(row, 'Type', 'Element type').upper() != 'AMR':
+                continue
+            if _amr_field(row, 'Scope').lower() != 'core':
+                continue
+            symbol = _amr_field(row, 'Element symbol', 'Gene symbol')
+            sub    = _amr_field(row, 'Subclass')
+            if symbol:
+                is_point = _amr_field(row, 'Subtype', 'Element subtype').upper().startswith('POINT')
+                (mutations if is_point else genes).add(symbol)
+            if sub and sub != 'NA':
+                subclasses.add(sub)
+    screened = bool(_read_text(organism_path))
+    return {'genes': sorted(genes), 'subclasses': sorted(subclasses),
+            'mutations': sorted(mutations) if screened else None}
+
+
+# QC verdicts
+
+def compute_id_qc(sk, min_ani, min_af, review_ani, screen_ani):
+    ani = sk.get('ani', NO_DATA)
+    af  = sk.get('align_fraction', NO_DATA)
+    try:
+        ani_v = float(ani)
+        af_v  = float(af)
+    except (TypeError, ValueError):
+        return NO_DATA if ani == NO_DATA else f'NO ID (ANI < {screen_ani:g}%)'
+    if af_v < min_af:
+        return f'NO ID (AF < {min_af:g}%)'
+    if ani_v >= min_ani:
+        return 'CONFIRMED'
+    if ani_v >= review_ani:
+        return 'REVIEW (borderline ANI)'
+    return f'INCONCLUSIVE (ANI < {review_ani:g}%)'
+
+
+def compute_assembly_qc(coverage, num_contigs, n50, min_cov, warn_contigs, fail_contigs, min_n50,
+                        contaminated):
+    try:
+        cov     = float(coverage)
+        contigs = int(float(num_contigs))
+        n50_v   = int(float(n50))
+    except (TypeError, ValueError):
+        return 'FAIL: contamination' if contaminated else NO_DATA
+    fails, warns = [], []
+    if cov < min_cov:
+        fails.append(f'coverage <{min_cov:g}x')
+    if contigs > fail_contigs:
+        fails.append(f'contigs >{fail_contigs}')
+    elif contigs >= warn_contigs:
+        warns.append(f'contigs >={warn_contigs}')
+    if n50_v < min_n50:
+        warns.append(f'N50 <{min_n50}')
+    if contaminated:
+        fails.append('contamination')
+    if fails:
+        return 'FAIL: ' + '; '.join(fails + warns)
+    if warns:
+        return 'Warning: ' + '; '.join(warns)
+    return 'PASS'
+
+
+# Per-file parsers - species-specific
+
+def get_ecoli_serotype(sample_id):
+    ecoli_json = f'{sample_id}_serotypefinder.json'
     if not os.path.isfile(ecoli_json):
         return None
     try:
@@ -164,27 +277,30 @@ def get_ecoli_serotype(sample_dir, sample_id):
         return f"{o_str}:{h_str}"
     except Exception as e:
         print(f"Warning: Could not parse SerotypeFinder JSON for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return NO_DATA
 
 
-def get_klebsiella_serotype(sample_dir, sample_id):
-    kleb_tsv = os.path.join(sample_dir, 'kleborate', 'kleborate_out',
-                            'klebsiella_pneumo_complex_output.txt')
-    if not os.path.isfile(kleb_tsv):
-        return None
-    try:
-        with open(kleb_tsv) as f:
-            reader = csv.DictReader(f, delimiter='\t')
-            for row in reader:
-                st = row.get('ST', '').strip()
-                return st if st and st != '-' else 'Not detected'
-    except Exception as e:
-        print(f"Warning: Could not parse Kleborate output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+def get_klebsiella_serotype(sample_id):
+    matches = sorted(glob.glob(f'{sample_id}_kleborate_*_output.txt'))
+    for path in matches:
+        try:
+            with open(path) as f:
+                reader = csv.DictReader(f, delimiter='\t')
+                if 'K_locus' not in (reader.fieldnames or []):
+                    continue
+                for row in reader:
+                    k = (row.get('K_locus') or '').strip()
+                    o = (row.get('O_locus') or '').strip()
+                    if k in ('', '-') and o in ('', '-'):
+                        return NOT_FOUND
+                    return f"{k or '-'}/{o or '-'}"
+        except Exception as e:
+            print(f"Warning: Could not parse Kleborate output for {sample_id}: {e}", file=sys.stderr)
+    return None
 
 
-def get_legionella_serotype(sample_dir, sample_id):
-    legsta_txt = os.path.join(sample_dir, 'legsta', 'legsta_output.txt')
+def get_legionella_serotype(sample_id):
+    legsta_txt = f'{sample_id}_legsta.txt'
     if not os.path.isfile(legsta_txt):
         return None
     try:
@@ -200,14 +316,11 @@ def get_legionella_serotype(sample_dir, sample_id):
                 return ','.join(loci)
     except Exception as e:
         print(f"Warning: Could not parse Legsta output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
-
-
-def get_salmonella_serotype(sample_dir, sample_id):
-    salm_dirs = glob.glob(os.path.join(sample_dir, 'seqsero2', 'SeqSero_result_*'))
-    if not salm_dirs:
         return None
-    salm_tsv = os.path.join(salm_dirs[0], 'SeqSero_result.tsv')
+
+
+def get_salmonella_serotype(sample_id):
+    salm_tsv = f'{sample_id}_seqsero2.tsv'
     if not os.path.isfile(salm_tsv):
         return None
     try:
@@ -218,14 +331,14 @@ def get_salmonella_serotype(sample_dir, sample_id):
                 serotype = row.get('Predicted serotype', '').strip()
                 if profile:
                     return f"{profile}({serotype})" if serotype else profile
-                return 'Not detected'
+                return NOT_FOUND
     except Exception as e:
         print(f"Warning: Could not parse SeqSero2 TSV for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return None
 
 
-def get_gas_serotype(sample_dir, sample_id):
-    gas_txt = os.path.join(sample_dir, 'emm_typing', 'groupAstrep_result.txt')
+def get_gas_serotype(sample_id):
+    gas_txt = f'{sample_id}_emm_typing.txt'
     if not os.path.isfile(gas_txt):
         return None
     try:
@@ -239,14 +352,14 @@ def get_gas_serotype(sample_dir, sample_id):
                         validated = emm_raw
                     elif fields[1] == 'EMM_nonValidated' and nonvalidated is None:
                         nonvalidated = emm_raw
-        return validated or nonvalidated or 'Not detected'
+        return validated or nonvalidated or NOT_FOUND
     except Exception as e:
         print(f"Warning: Could not parse emm-typing-tool output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return None
 
 
-def get_shigella_serotype(sample_dir, sample_id):
-    sh_txt = os.path.join(sample_dir, 'shigatyper', 'shigatyper_output.txt')
+def get_shigella_serotype(sample_id):
+    sh_txt = f'{sample_id}_shigatyper.txt'
     if not os.path.isfile(sh_txt):
         return None
     try:
@@ -255,17 +368,17 @@ def get_shigella_serotype(sample_dir, sample_id):
             for line in f:
                 if found_header:
                     fields = line.strip().split('\t')
-                    return fields[1].strip() if len(fields) >= 2 else 'Not detected'
+                    return fields[1].strip() if len(fields) >= 2 else NOT_FOUND
                 if line.startswith('sample\t'):
                     found_header = True
-        return 'Not detected'
+        return NOT_FOUND
     except Exception as e:
         print(f"Warning: Could not parse Shigatyper output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return NO_DATA
 
 
-def get_pneumococcal_serotype(sample_dir, sample_id):
-    pred_csv = os.path.join(sample_dir, 'seroba', sample_id, 'pred.csv')
+def get_pneumococcal_serotype(sample_id):
+    pred_csv = f'{sample_id}_seroba.csv'
     if not os.path.isfile(pred_csv):
         return None
     try:
@@ -273,66 +386,39 @@ def get_pneumococcal_serotype(sample_dir, sample_id):
             reader = csv.DictReader(f)
             for row in reader:
                 serotype = row.get('Serotype', '').strip()
-                return serotype if serotype else 'Not detected'
+                return serotype if serotype else NOT_FOUND
     except Exception as e:
         print(f"Warning: Could not parse Seroba pred.csv for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return None
 
 
 def _parse_kaptive_txt(filepath):
-    """Return (locus, type) from a kaptive v3 TSV output file."""
     try:
         with open(filepath) as f:
             reader = csv.DictReader(f, delimiter='\t')
             for row in reader:
                 locus = row.get('Best match locus', '').strip()
                 ktype = row.get('Best match type', '').strip()
-                return locus, ktype
+                return locus, '' if ktype.lower().startswith('unknown') else ktype
     except Exception:
         pass
     return '', ''
 
 
-def get_acinetobacter_serotype(sample_dir, sample_id):
-    k_txt  = os.path.join(sample_dir, 'kaptive_ab', f'{sample_id}_ab_k.txt')
-    oc_txt = os.path.join(sample_dir, 'kaptive_ab', f'{sample_id}_ab_oc.txt')
-    if not os.path.isfile(k_txt) and not os.path.isfile(oc_txt):
+def get_kaptive_serotype(sample_id, variant, o_suffix):
+    paths = [f'{sample_id}_{variant}_k.txt', f'{sample_id}_{variant}_{o_suffix}.txt']
+    if not any(os.path.isfile(p) for p in paths):
         return None
-    try:
-        k_locus,  k_type  = _parse_kaptive_txt(k_txt)  if os.path.isfile(k_txt)  else ('', '')
-        oc_locus, oc_type = _parse_kaptive_txt(oc_txt) if os.path.isfile(oc_txt) else ('', '')
-        parts = []
-        if k_locus or k_type:
-            parts.append(f"{k_locus}({k_type})" if k_locus and k_type else k_locus or k_type)
-        if oc_locus or oc_type:
-            parts.append(f"{oc_locus}({oc_type})" if oc_locus and oc_type else oc_locus or oc_type)
-        return '/'.join(parts) if parts else 'Not detected'
-    except Exception as e:
-        print(f"Warning: Could not parse Kaptive output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+    parts = []
+    for path in paths:
+        locus, ktype = _parse_kaptive_txt(path)
+        if locus or ktype:
+            parts.append(f"{locus}({ktype})" if locus and ktype else locus or ktype)
+    return '/'.join(parts) or NOT_FOUND
 
 
-def get_vibrio_serotype(sample_dir, sample_id):
-    k_txt = os.path.join(sample_dir, 'kaptive_vp', f'{sample_id}_vp_k.txt')
-    o_txt = os.path.join(sample_dir, 'kaptive_vp', f'{sample_id}_vp_o.txt')
-    if not os.path.isfile(k_txt) and not os.path.isfile(o_txt):
-        return None
-    try:
-        k_locus, k_type = _parse_kaptive_txt(k_txt) if os.path.isfile(k_txt) else ('', '')
-        o_locus, o_type = _parse_kaptive_txt(o_txt) if os.path.isfile(o_txt) else ('', '')
-        parts = []
-        if k_locus or k_type:
-            parts.append(f"{k_locus}({k_type})" if k_locus and k_type else k_locus or k_type)
-        if o_locus or o_type:
-            parts.append(f"{o_locus}({o_type})" if o_locus and o_type else o_locus or o_type)
-        return '/'.join(parts) if parts else 'Not detected'
-    except Exception as e:
-        print(f"Warning: Could not parse Kaptive VP output for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
-
-
-def get_pseudomonas_serotype(sample_dir, sample_id):
-    pasty_tsv = os.path.join(sample_dir, 'pasty', f'{sample_id}.tsv')
+def get_pseudomonas_serotype(sample_id):
+    pasty_tsv = f'{sample_id}.tsv'
     if not os.path.isfile(pasty_tsv):
         return None
     try:
@@ -340,357 +426,267 @@ def get_pseudomonas_serotype(sample_dir, sample_id):
             reader = csv.DictReader(f, delimiter='\t')
             for row in reader:
                 stype = row.get('type', '').strip()
-                return stype if stype else 'Not detected'
+                return stype if stype else NOT_FOUND
     except Exception as e:
         print(f"Warning: Could not parse pasty TSV for {sample_id}: {e}", file=sys.stderr)
-        return 'Not detected'
+        return None
 
 
-# BMGAP2 data parser
-
-def parse_bmgap2(sample_dir, sample_id, scheme, hinfluenzae_txt=None):
-    """Parse BMGAP2 AMR, LocusExtractor, and BMScan outputs for Nm/Hi samples."""
-    d = {k: NO_DATA for k in [
-        'penA_allele', 'penA_mutations', 'penA_phenotype',
-        'gyrA_allele', 'gyrA_mutations', 'gyrA_phenotype',
-        'parC_allele', 'parC_phenotype',
-        'rpoB_allele', 'rpoB_phenotype',
-        'ponA_allele', 'ponA_phenotype',
-        'predicted_resistance',
-        'bmgap2_species', 'bmgap2_mlst_st', 'bmgap2_mlst_cc',
-        'FHbp_variant', 'FHbp_subfamily', 'FHbp_peptide',
-        'NadA_variant', 'NhbA_peptide', 'vaccine_4CMenB_coverage',
-        'folA_allele', 'folA_phenotype',
-        'blaTEM1_status', 'blaROB1_status',
-    ]}
-
-    # AMR JSON
-    amr_jsons = glob.glob(os.path.join(sample_dir, 'bmgap2_amr', f'{sample_id}*amr_data.json'))
-    if amr_jsons:
-        try:
-            with open(amr_jsons[0]) as f:
-                amr = json.load(f)
-            genes = amr.get('amr_genes', {})
-
-            pena = find_gene(genes, 'penA')
-            if pena:
-                d['penA_allele']    = pena.get('allele', 'Not detected')
-                muts = list(pena.get('known_mutations', {}).keys())
-                d['penA_mutations'] = ';'.join(muts) if muts else 'None'
-                pen_pheno = (amr.get('antimicrobics', {})
-                                .get('Penicillins', {}).get('Penicillin', {}))
-                d['penA_phenotype'] = pen_pheno.get('predicted_phenotype', 'Not detected')
-
-            gyra = find_gene(genes, 'gyrA')
-            if gyra:
-                d['gyrA_allele']    = gyra.get('allele', 'Not detected')
-                muts = list(gyra.get('known_mutations', {}).keys())
-                d['gyrA_mutations'] = ';'.join(muts) if muts else 'None'
-                d['gyrA_phenotype'] = 'Susceptible' if not muts else 'Check'
-
-            parc = find_gene(genes, 'parC')
-            if parc:
-                d['parC_allele']    = parc.get('allele', 'Not detected')
-                muts = list(parc.get('known_mutations', {}).keys())
-                d['parC_phenotype'] = 'Susceptible' if not muts else 'Check'
-
-            rpob = find_gene(genes, 'rpoB')
-            if rpob:
-                d['rpoB_allele']    = rpob.get('allele', 'Not detected')
-                muts = list(rpob.get('known_mutations', {}).keys())
-                d['rpoB_phenotype'] = 'Susceptible' if not muts else 'Resistant'
-
-            pona = find_gene(genes, 'ponA')
-            if pona:
-                d['ponA_allele']    = pona.get('allele', 'Not detected')
-                muts = list(pona.get('known_mutations', {}).keys())
-                d['ponA_phenotype'] = 'Susceptible' if not muts else 'Check'
-
-            if scheme == 'hinfluenzae':
-                ftsi = find_gene(genes, 'ftsI')
-                if ftsi:
-                    d['penA_allele']    = ftsi.get('allele', 'Not detected')
-                    muts = list(ftsi.get('known_mutations', {}).keys())
-                    d['penA_mutations'] = ';'.join(muts) if muts else 'None'
-                    pen_dict = amr.get('antimicrobics', {}).get('Penicillins', {})
-                    if pen_dict:
-                        d['penA_phenotype'] = next(iter(pen_dict.values())).get(
-                            'predicted_phenotype', 'Not detected'
-                        )
-                    else:
-                        d['penA_phenotype'] = 'Susceptible' if not muts else 'Check'
-
-                fola = find_gene(genes, 'folA')
-                if fola:
-                    d['folA_allele']    = fola.get('allele', 'Not detected')
-                    muts = list(fola.get('known_mutations', {}).keys())
-                    d['folA_phenotype'] = 'Susceptible' if not muts else 'Resistant'
-
-                blatem = find_gene(genes, 'blaTEM-1')
-                if blatem:
-                    d['blaTEM1_status'] = blatem.get('status', 'Not detected')
-
-                blarob = find_gene(genes, 'blaROB-1')
-                if blarob:
-                    d['blaROB1_status'] = blarob.get('status', 'Not detected')
-
-            d['predicted_resistance'] = amr.get('summary', {}).get('predicted_resistance', 'None')
-
-        except Exception as e:
-            print(f"Warning: Could not parse BMGAP2 AMR JSON for {sample_id}: {e}", file=sys.stderr)
-
-    # LocusExtractor CSV
-    le_dirs = glob.glob(os.path.join(sample_dir, 'bmgap2_locusextractor', f'LE_*_{sample_id}_*'))
-    if le_dirs:
-        le_csv = os.path.join(le_dirs[0], 'Results_text', f'molecular_data_{sample_id}.csv')
-        if os.path.isfile(le_csv):
-            try:
-                with open(le_csv) as f:
-                    reader = csv.DictReader(f)
-                    all_rows = list(reader)
-
-                prokka_rows = [r for r in all_rows if 'prokka' in r.get('Filename', '')]
-                row = prokka_rows[0] if prokka_rows else (all_rows[0] if all_rows else None)
-                if row is not None:
-                    if scheme == 'hinfluenzae':
-                        d['bmgap2_mlst_st'] = row.get('Hi_MLST_ST', '') or NO_DATA
-                        hi_st = d['bmgap2_mlst_st']
-                        d['bmgap2_mlst_cc'] = NO_DATA
-                        if (hinfluenzae_txt and os.path.isfile(hinfluenzae_txt)
-                                and hi_st not in [NO_DATA, 'Not detected', 'New', 'NA', '']):
-                            try:
-                                with open(hinfluenzae_txt) as ht:
-                                    for hrow in ht:
-                                        hcols = hrow.strip().split('\t')
-                                        if hcols[0] == hi_st:
-                                            d['bmgap2_mlst_cc'] = (
-                                                hcols[8] if len(hcols) >= 9 else 'Not detected'
-                                            )
-                                            break
-                            except Exception:
-                                pass
-                    else:
-                        d['bmgap2_mlst_st'] = row.get('Nm_MLST_ST', '') or NO_DATA
-                        d['bmgap2_mlst_cc'] = row.get('Nm_MLST_cc', '') or NO_DATA
-
-                    d['FHbp_variant']  = normalize_le_value(row.get('FHbp_protein_subvariant_Novartis', ''))
-                    d['FHbp_subfamily'] = normalize_le_value(row.get('FHbp_subfamily', ''))
-                    d['FHbp_peptide']  = normalize_le_value(row.get('FHbp_protein_subvariant_Oxford', ''))
-                    d['NadA_variant']  = normalize_le_value(row.get('NadA_Protein_subvariant_Novartis', ''))
-                    d['NhbA_peptide']  = normalize_le_value(row.get('NhbA_Protein_subvariant_Novartis', ''))
-
-                    if scheme == 'hinfluenzae':
-                        d['vaccine_4CMenB_coverage'] = 'Not applicable'
-                    else:
-                        has_fhbp = d['FHbp_variant'] not in [NO_DATA, 'Not detected']
-                        has_nada = d['NadA_variant'] not in [NO_DATA, 'Not detected']
-                        has_nhba = d['NhbA_peptide'] not in [NO_DATA, 'Not detected']
-                        if has_fhbp and (has_nada or has_nhba):
-                            d['vaccine_4CMenB_coverage'] = 'Likely'
-                        elif has_fhbp:
-                            d['vaccine_4CMenB_coverage'] = 'Possible'
-                        else:
-                            d['vaccine_4CMenB_coverage'] = 'Unlikely'
-            except Exception as e:
-                print(f"Warning: Could not parse LocusExtractor CSV for {sample_id}: {e}", file=sys.stderr)
-
-    # BMScan JSON
-    bmscan_dir = os.path.join(sample_dir, 'bmgap2_bmscan')
-    if os.path.isdir(bmscan_dir):
-        bmscan_jsons = glob.glob(os.path.join(bmscan_dir, 'species_analysis_*.json'))
-        if bmscan_jsons:
-            try:
-                with open(bmscan_jsons[0]) as f:
-                    bmscan = json.load(f)
-                for sample_data in bmscan.values():
-                    if 'mash_results' in sample_data:
-                        d['bmgap2_species'] = sample_data['mash_results'].get('species', '-')
-                        break
-            except Exception as e:
-                print(f"Warning: Could not parse BMScan JSON for {sample_id}: {e}", file=sys.stderr)
-
-    return d
+def get_listeria_serotype(sample_id):
+    liss_txt = f'{sample_id}_lissero.txt'
+    if not os.path.isfile(liss_txt):
+        return None
+    try:
+        with open(liss_txt) as f:
+            reader = csv.DictReader(f, delimiter='\t')
+            for row in reader:
+                serotype = row.get('SEROTYPE', '').strip()
+                return serotype if serotype else NOT_FOUND
+    except Exception as e:
+        print(f"Warning: Could not parse LisSero output for {sample_id}: {e}", file=sys.stderr)
+        return None
 
 
 # Report headers
 
 HEADER_STANDARD = [
     'sampleID',
-    'speciesID_mash', 'nearest_neighbor_mash', 'mash_distance',
-    'speciesID_kraken', 'kraken_percent',
-    'mlst_scheme', 'mlst_st', 'serotype',
-    'num_clean_reads', 'avg_readlength', 'avg_read_qual', 'est_coverage',
+    'species_id_qc', 'contamination_flag', 'assembly_qc',
+    'skani_species', 'skani_ani', 'skani_align_fraction', 'skani_reference',
+    'mash_species', 'mash_reference', 'mash_distance',
+    'kraken2_species', 'kraken2_percent',
+    'serotype', 'mlst_scheme', 'mlst_st',
+    'num_clean_reads', 'avg_read_length', 'avg_read_qual', 'est_coverage',
     'num_contigs', 'longest_contig', 'N50', 'L50', 'total_length', 'gc_content',
     'annotated_cds',
 ]
 
-HEADER_NM = [
-    'sampleID',
-    'pmga_species', 'bmgap2_species', 'bmgap2_mlst_st', 'bmgap2_mlst_cc', 'serotype_notes', 'nm_serogroup', 'predicted_resistance',
-    'penA_allele', 'penA_mutations', 'penA_phenotype',
-    'gyrA_allele', 'gyrA_mutations', 'gyrA_phenotype',
-    'parC_allele', 'parC_phenotype',
-    'rpoB_allele', 'rpoB_phenotype',
-    'ponA_allele', 'ponA_phenotype',
-    'FHbp_variant', 'FHbp_subfamily', 'FHbp_peptide',
-    'NadA_variant', 'NhbA_peptide', 'vaccine_4CMenB_coverage',
-]
+HEADER_AMR = ['sampleID', 'carbapenemase_target',
+              'amr_genes', 'amr_point_mutations', 'amr_subclass']
 
-HEADER_HI = [
-    'sampleID',
-    'pmga_species', 'bmgap2_species', 'bmgap2_mlst_st', 'bmgap2_mlst_cc', 'serotype_notes', 'hi_serotype', 'predicted_resistance',
-    'ftsI_allele', 'ftsI_mutations', 'ftsI_phenotype',
-    'gyrA_allele', 'gyrA_mutations', 'gyrA_phenotype',
-    'parC_allele', 'parC_phenotype',
-    'rpoB_allele', 'rpoB_phenotype',
-    'folA_allele', 'folA_phenotype',
-    'blaTEM1_status', 'blaROB1_status',
-]
+# MultiQC custom-content emitters
+
+MQC_SPECIES_HEADER = ['Sample', 'skani_species', 'skani_ani', 'skani_align_fraction',
+                      'species_id_qc', 'contamination_flag', 'assembly_qc']
+MQC_TYPING_HEADER  = ['Sample', 'mlst_scheme', 'mlst_st', 'serotype']
+
+MQC_AMR_HEADER     = ['Sample', 'carbapenemase_target',
+                      'amr_gene_count', 'amr_genes', 'amr_point_mutations', 'amr_subclass']
+
+
+def std_cols(mqc_header):
+    return [0] + [HEADER_STANDARD.index(c) for c in mqc_header[1:]]
+
+
+def _mqc_preamble(section_id, section_name, description, pconfig=None, headers=None):
+    lines = [
+        f"# id: '{section_id}'",
+        f"# section_name: '{section_name}'",
+        f"# description: '{description}'",
+        "# plot_type: 'table'",
+    ]
+    if pconfig:
+        lines.append("# pconfig:")
+        for k, v in pconfig.items():
+            val = str(v).lower() if isinstance(v, bool) else f"'{v}'"
+            lines.append(f"#     {k}: {val}")
+    if headers:
+        lines.append("# headers:")
+        for col, opts in headers.items():
+            lines.append(f"#     {col}:")
+            for k, v in opts.items():
+                val = str(v).lower() if isinstance(v, bool) else f"'{v}'"
+                lines.append(f"#         {k}: {val}")
+    return lines
+
+
+def _write_mqc(path, preamble_lines, header, cols, rows):
+    with open(path, 'w') as fh:
+        for pl in preamble_lines:
+            fh.write(pl + '\n')
+        fh.write('\t'.join(header) + '\n')
+        for row in sorted(rows, key=lambda r: r[0]):
+            fh.write('\t'.join(str(row[i]) for i in cols) + '\n')
+    print(f"summary_report.py: wrote {path} ({len(rows)} sample(s))")
+
+
+def emit_sanibel_mqc_tables(rows_std):
+    _write_mqc(
+        'sanibel_species_mqc.tsv',
+        _mqc_preamble(
+            'sanibel_species', 'Species ID and QC',
+            'skani ANI-confirmed consensus species call with QC verdicts.',
+            pconfig={'id': 'sanibel_species_table', 'col1_header': 'Sample',
+                     'no_violin': True},
+        ),
+        MQC_SPECIES_HEADER, std_cols(MQC_SPECIES_HEADER), rows_std,
+    )
+    _write_mqc(
+        'sanibel_typing_mqc.tsv',
+        _mqc_preamble(
+            'sanibel_typing', 'MLST and Serotyping',
+            'MLST scheme and sequence type, and species-specific serotype.',
+            pconfig={'id': 'sanibel_typing_table', 'col1_header': 'Sample',
+                     'no_violin': True, 'only_defined_headers': False},
+            headers={'mlst_st': {'scale': False, 'format': '{}'}},
+        ),
+        MQC_TYPING_HEADER, std_cols(MQC_TYPING_HEADER), rows_std,
+    )
+
+
+def amr_row(sid, amr):
+    if amr is None:
+        return [sid] + [NO_DATA] * (len(HEADER_AMR) - 1)
+    genes, mutations = amr['genes'], amr['mutations']
+    return [sid, carbapenemase_target_genes(genes),
+            ', '.join(genes) or 'None',
+            NO_DATA if mutations is None else ', '.join(mutations) or 'None',
+            ', '.join(amr['subclasses']) or 'None']
+
+
+def emit_sanibel_amr_mqc_table(amr_by_sample):
+    if not amr_by_sample:
+        return
+    rows = []
+    for sid, amr in amr_by_sample.items():
+        row = amr_row(sid, amr)
+        rows.append(row[:2] + [NO_DATA if amr is None else len(amr['genes'])] + row[2:])
+    _write_mqc(
+        'sanibel_amr_mqc.tsv',
+        _mqc_preamble(
+            'sanibel_amr', 'Antimicrobial Resistance',
+            'Acquired AMR genes and, for species AMRFinderPlus supports, point mutations. '
+            'Stress and virulence elements are excluded. carbapenemase_target covers VIM, KPC, IMP, NDM '
+            'and the OXA-48 family only, so None does not exclude other carbapenemases.',
+            pconfig={'id': 'sanibel_amr_table', 'col1_header': 'Sample',
+                     'no_violin': True},
+        ),
+        MQC_AMR_HEADER, list(range(len(MQC_AMR_HEADER))), rows,
+    )
 
 
 # Main
 
 def main():
     parser = argparse.ArgumentParser(description='Build Sanibel summary reports.')
-    parser.add_argument('--outdir',          required=True, help='Pipeline output directory')
-    parser.add_argument('--neisseria_txt',   default=None,  help='Neisseria MLST CC lookup table')
-    parser.add_argument('--hinfluenzae_txt', default=None,  help='H. influenzae MLST CC lookup table')
+    parser.add_argument('--samples', nargs='+', required=True, help='Every submitted sample ID')
     args = parser.parse_args()
 
-    outdir          = args.outdir
-    neisseria_txt   = args.neisseria_txt
-    hinfluenzae_txt = args.hinfluenzae_txt
-
-    samples = sorted(
-        f.replace('_assembly_stats.txt', '')
-        for f in glob.glob('*_assembly_stats.txt')
-    )
-
-    if not samples:
-        print('summary_report.py: no *_assembly_stats.txt files found.', file=sys.stderr)
-        sys.exit(1)
+    samples = sorted(set(args.samples))
 
     rows_std = []
-    rows_nm  = []
-    rows_hi  = []
+    amr_by_sample = {}
 
     for sid in samples:
-        sample_dir = os.path.join(outdir, sid)
+        if not os.path.isfile(f'{sid}_assembly_stats.txt'):
+            rows_std.append([sid, NO_DATA, NO_DATA, 'FAIL: no assembly']
+                            + [NO_DATA] * (len(HEADER_STANDARD) - 4))
+            amr_by_sample[sid] = None
+            continue
+
+        amr_by_sample[sid] = parse_amrfinder(f'{sid}_amrfinderplus_report.tsv',
+                                             f'{sid}_amrfinder_organism.txt')
 
         asm  = parse_assembly_stats(f'{sid}_assembly_stats.txt')
         rm   = parse_read_metrics(f'{sid}_readMetrics.txt')
         cds  = parse_prokka_txt(f'{sid}.txt')
-        mlst = parse_mlst(f'{sid}.mlst', neisseria_txt, hinfluenzae_txt)
+        mlst = parse_mlst(f'{sid}.mlst')
         kr   = parse_kraken_report(f'{sid}.report')
-        pmga = parse_pmga(f'{sid}sta.txt')
 
-        scheme  = mlst['scheme']
-        pmga_sp = pmga['species'] or NO_DATA
+        skani_path = f'{sid}_skani.tsv'
+        resolved   = _read_text(f'{sid}_species_resolved.txt')
+        sk = (skani_fields(read_skani_rows(skani_path), resolved)
+              if os.path.isfile(skani_path) else SKANI_NO_DATA)
 
-        common = [
-            sid,
-            f"{asm['genus']}_{asm['species']}", asm['accession'], asm['mash_distance'],
-            kr['species'], kr['percent'],
-        ]
+        skani_ID_val     = sk['confirmed_species']
+        skani_ANI_val    = sk['ani']
+        skani_align_val  = sk['align_fraction']
+        skani_ID_ref_val = sk['reference']
 
-        if scheme == 'neisseria':
-            bm = parse_bmgap2(sample_dir, sid, scheme, hinfluenzae_txt)
-            serotype = pmga['prediction'] or NO_DATA
-            std_row = common + [
-                scheme, mlst['st'], serotype,
-                rm['num_reads'], rm['avg_read_len'], rm['avg_qual'], rm['coverage'],
-                asm['num_contigs'], asm['longest_contig'], asm['n50'], asm['l50'],
-                asm['total_length'], asm['gc_content'], cds,
-            ]
-            rows_std.append(std_row)
-            nm_row = [
-                sid,
-                pmga_sp,
-                bm['bmgap2_species'], bm['bmgap2_mlst_st'], bm['bmgap2_mlst_cc'],
-                pmga['serotype_notes'],
-                pmga['prediction'] or NO_DATA,
-                bm['predicted_resistance'],
-                bm['penA_allele'], bm['penA_mutations'], bm['penA_phenotype'],
-                bm['gyrA_allele'], bm['gyrA_mutations'], bm['gyrA_phenotype'],
-                bm['parC_allele'], bm['parC_phenotype'],
-                bm['rpoB_allele'], bm['rpoB_phenotype'],
-                bm['ponA_allele'], bm['ponA_phenotype'],
-                bm['FHbp_variant'], bm['FHbp_subfamily'], bm['FHbp_peptide'],
-                bm['NadA_variant'], bm['NhbA_peptide'], bm['vaccine_4CMenB_coverage'],
-            ]
-            rows_nm.append(nm_row)
+        skani_genus  = genus_of(skani_ID_val) if skani_ID_val not in (NO_DATA, 'No ID') else None
 
-        elif scheme == 'hinfluenzae':
-            bm = parse_bmgap2(sample_dir, sid, scheme, hinfluenzae_txt)
-            serotype = pmga['prediction'] or NO_DATA
-            std_row = common + [
-                scheme, mlst['st'], serotype,
-                rm['num_reads'], rm['avg_read_len'], rm['avg_qual'], rm['coverage'],
-                asm['num_contigs'], asm['longest_contig'], asm['n50'], asm['l50'],
-                asm['total_length'], asm['gc_content'], cds,
-            ]
-            rows_std.append(std_row)
-            hi_row = [
-                sid,
-                pmga_sp,
-                bm['bmgap2_species'], bm['bmgap2_mlst_st'], bm['bmgap2_mlst_cc'],
-                pmga['serotype_notes'],
-                pmga['prediction'] or NO_DATA,
-                bm['predicted_resistance'],
-                bm['penA_allele'], bm['penA_mutations'], bm['penA_phenotype'],
-                bm['gyrA_allele'], bm['gyrA_mutations'], bm['gyrA_phenotype'],
-                bm['parC_allele'], bm['parC_phenotype'],
-                bm['rpoB_allele'], bm['rpoB_phenotype'],
-                bm['folA_allele'], bm['folA_phenotype'],
-                bm['blaTEM1_status'], bm['blaROB1_status'],
-            ]
-            rows_hi.append(hi_row)
+        blast16s_path = f'{sid}_16s_blast.tsv'
 
+        scheme = mlst['scheme']
+
+        if pmga_serotyped(skani_ID_val):
+            serotype = parse_pmga_prediction(f'{sid}sta.txt') or NO_DATA
+            if cc_reported(skani_ID_val) and mlst['cc'] not in (NO_DATA, 'Not applicable', 'Not assigned'):
+                serotype = f"{serotype} ({format_clonal_complex(mlst['cc'])})"
         else:
-            # Species-specific serotype from published output dirs
             serotype = NO_DATA
-            for getter in [
-                lambda: get_ecoli_serotype(sample_dir, sid),
-                lambda: get_klebsiella_serotype(sample_dir, sid),
-                lambda: get_legionella_serotype(sample_dir, sid),
-                lambda: get_salmonella_serotype(sample_dir, sid),
-                lambda: get_gas_serotype(sample_dir, sid),
-                lambda: get_shigella_serotype(sample_dir, sid),
-                lambda: get_pneumococcal_serotype(sample_dir, sid),
-                lambda: get_acinetobacter_serotype(sample_dir, sid),
-                lambda: get_vibrio_serotype(sample_dir, sid),
-                lambda: get_pseudomonas_serotype(sample_dir, sid),
+            complex_getters = [
+                lambda: get_ecoli_serotype(sid),
+                lambda: get_shigella_serotype(sid),
+            ]
+            if skani_genus == 'Shigella':
+                complex_getters.reverse()
+            for getter in complex_getters + [
+                lambda: get_klebsiella_serotype(sid),
+                lambda: get_legionella_serotype(sid),
+                lambda: get_salmonella_serotype(sid),
+                lambda: get_gas_serotype(sid),
+                lambda: get_pneumococcal_serotype(sid),
+                lambda: get_kaptive_serotype(sid, 'ab', 'oc'),
+                lambda: get_kaptive_serotype(sid, 'vp', 'o'),
+                lambda: get_pseudomonas_serotype(sid),
+                lambda: get_listeria_serotype(sid),
             ]:
                 result = getter()
                 if result is not None:
                     serotype = result
                     break
+            if (serotype == NO_DATA and skani_genus
+                    and skani_ID_val not in SEROTYPED_SPECIES and skani_genus not in SEROTYPED_GENERA):
+                serotype = NOT_APPLICABLE
 
-            row = common + [
-                scheme, mlst['st'], serotype,
-                rm['num_reads'], rm['avg_read_len'], rm['avg_qual'], rm['coverage'],
-                asm['num_contigs'], asm['longest_contig'], asm['n50'], asm['l50'],
-                asm['total_length'], asm['gc_content'], cds,
-            ]
-            rows_std.append(row)
+        species_id_qc = compute_id_qc(sk, SKANI_MIN_ANI, SKANI_MIN_AF, SP_REVIEW_ANI, SKANI_SCREEN_ANI)
+        in_complex = skani_ID_val == 'Escherichia_coli' or skani_genus == 'Shigella'
+        if species_id_qc == 'CONFIRMED' and in_complex and not resolved:
+            species_id_qc = 'REVIEW (E. coli/Shigella unresolved)'
+
+        if not os.path.isfile(blast16s_path):
+            contamination_flag = NO_DATA
+        elif not skani_genus or not (species_id_qc == 'CONFIRMED' or species_id_qc.startswith('REVIEW')):
+            contamination_flag = 'Species not confirmed'
+        else:
+            contamination_flag = detect_contamination(
+                extract_contam_candidates(blast16s_path), skani_genus)
+        contaminated = contamination_flag.startswith('Possible contamination')
+        if contaminated and species_id_qc == 'CONFIRMED':
+            species_id_qc = 'REVIEW (mixed sample)'
+        assembly_qc = compute_assembly_qc(
+            rm['coverage'], asm['num_contigs'], asm['n50'],
+            QC_MIN_COVERAGE, QC_WARN_CONTIGS, QC_FAIL_CONTIGS, QC_MIN_N50, contaminated)
+
+        std_row = [
+            sid,
+            species_id_qc, contamination_flag, assembly_qc,
+            skani_ID_val, skani_ANI_val, skani_align_val, skani_ID_ref_val,
+            f"{asm['genus']}_{asm['species']}", asm['accession'], asm['mash_distance'],
+            kr['species'], kr['percent'],
+            serotype, scheme, mlst['st'],
+            rm['num_reads'], rm['avg_read_len'], rm['avg_qual'], rm['coverage'],
+            asm['num_contigs'], asm['longest_contig'], asm['n50'], asm['l50'],
+            asm['total_length'], asm['gc_content'], cds,
+        ]
+        rows_std.append(std_row)
 
     def write_report(path, header, rows):
-        with open(path, 'w') as fh:
+        with open(path, 'w', encoding='utf-16', newline='\r\n') as fh:
             fh.write('\t'.join(header) + '\n')
             for row in sorted(rows, key=lambda r: r[0]):
-                fh.write('\t'.join(str(v) for v in row) + '\n')
+                fh.write('\t'.join(str(v).replace(',', ';') for v in row) + '\n')
         print(f"summary_report.py: wrote {path} ({len(rows)} sample(s))")
 
-    if rows_std:
-        write_report('sum_report.txt',    HEADER_STANDARD, rows_std)
-    if rows_nm:
-        write_report('nm_sum_report.txt', HEADER_NM,       rows_nm)
-    if rows_hi:
-        write_report('hi_sum_report.txt', HEADER_HI,       rows_hi)
+    rows_amr = [amr_row(sid, amr) for sid, amr in amr_by_sample.items()]
 
-    if not (rows_std or rows_nm or rows_hi):
-        print('summary_report.py: no rows generated.', file=sys.stderr)
-        sys.exit(1)
+    write_report('sum_report.txt', HEADER_STANDARD, rows_std)
+    if rows_amr:
+        write_report('amr_report.txt', HEADER_AMR, rows_amr)
+
+    emit_sanibel_mqc_tables(rows_std)
+    emit_sanibel_amr_mqc_table(amr_by_sample)
 
 
 if __name__ == '__main__':

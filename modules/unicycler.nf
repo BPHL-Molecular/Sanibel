@@ -1,6 +1,6 @@
 process unicycler {
     tag "${meta.id}"
-    publishDir "${params.output}/${meta.id}/assembly", mode: 'copy'
+    publishDir { "${params.output}/${meta.id}/assembly" }, mode: 'copy'
 
     input:
         tuple val(meta), path(reads)
@@ -18,5 +18,10 @@ process unicycler {
         --verbosity 2 --threads ${task.cpus}
 
     mv assembly/assembly.fasta ${prefix}.fasta
+
+    if ! grep -q '^>' ${prefix}.fasta; then
+        echo "unicycler: ${prefix} assembled no contigs" >&2
+        exit 1
+    fi
     """
 }

@@ -1,6 +1,6 @@
 process kraken {
     tag "${meta.id}"
-    publishDir "${params.output}/${meta.id}/kraken_out", mode: 'copy'
+    publishDir { "${params.output}/${meta.id}/kraken2" }, mode: 'copy'
 
     input:
         tuple val(meta), path(reads)
@@ -15,7 +15,7 @@ process kraken {
         --threads ${task.cpus} \\
         --use-names \\
         --report ${prefix}.report \\
-        --output ${prefix}_kraken.out \\
+        --output /dev/null \\
         --paired ${reads[0]} ${reads[1]}
     """
 }
