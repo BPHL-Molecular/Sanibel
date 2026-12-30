@@ -126,6 +126,7 @@ serotyping and PMGA run and the report shows whatever they found. The failure is
 | `CONFIRMED` | ANI 95 or better, aligned fraction 50 or better |
 | `REVIEW (borderline ANI)` | ANI from 94 up to 95 |
 | `REVIEW (E. coli/Shigella unresolved)` | the complex could not be resolved, see above |
+| `REVIEW (mixed sample)` | ANI and aligned fraction passed, but `contamination_flag` found a foreign genus; the species call, typing and AMR columns can describe the minor organism |
 | `INCONCLUSIVE (ANI < 94%)` | a reference was named but sits below the review band |
 | `NO ID (AF < 50%)` | aligned fraction under 50, checked before ANI |
 | `NO ID (ANI < 80%)` | no reference reached skani's screen, so none was named |

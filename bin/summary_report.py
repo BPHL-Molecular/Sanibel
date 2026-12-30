@@ -653,6 +653,8 @@ def main():
             contamination_flag = detect_contamination(
                 extract_contam_candidates(blast16s_path), skani_genus)
         contaminated = contamination_flag.startswith('Possible contamination')
+        if contaminated and species_id_qc == 'CONFIRMED':
+            species_id_qc = 'REVIEW (mixed sample)'
         assembly_qc = compute_assembly_qc(
             rm['coverage'], asm['num_contigs'], asm['n50'],
             QC_MIN_COVERAGE, QC_WARN_CONTIGS, QC_FAIL_CONTIGS, QC_MIN_N50, contaminated)
