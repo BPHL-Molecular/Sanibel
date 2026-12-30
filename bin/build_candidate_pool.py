@@ -11,7 +11,8 @@ Output (stdout, TSV):
 Each row is one candidate species. Each tool's top-3 (mash by distance, kraken by
 reads, 16S by length tier then pident) is seeded into the pool regardless of corroboration; the
 remaining slots fill by number of supporting tools (desc), then mash_distance (asc),
-then blast16s_pident (desc), capped at POOL_CAP.
+then blast16s_pident (desc), capped at POOL_CAP. When the capped pool holds E. coli or
+any Shigella, the missing members of EC_SHIGELLA are appended past the cap.
 """
 
 import os
@@ -31,6 +32,14 @@ SEED_TOP            = 3
 POOL_CAP            = 15
 
 NA = 'NA'
+
+# NCBI taxon lookup cannot resolve a genus with no species epithet
+UNNAMED_SPECIES = {'sp.', 'sp', 'na'}
+
+# ANI cannot rank species inside this complex, so skani needs every member to confirm the ShigaTyper call
+EC_SHIGELLA      = ['Escherichia coli', 'Shigella sonnei', 'Shigella flexneri',
+                    'Shigella boydii', 'Shigella dysenteriae']
+EC_SHIGELLA_KEYS = {name.lower() for name in EC_SHIGELLA}
 
 HEADER = ['species', 'tools', 'accession', 'mash_distance', 'kraken_pct', 'blast16s_pident']
 
@@ -139,6 +148,8 @@ def merge_candidates(mash_cands, mash_all, kraken_cands, blast16s_cands, kraken_
 
     def _upsert(genus, species, tool, accession=NA,
                 mash_distance=None, kraken_pct=None, blast16s_pident=None):
+        if species.lower() in UNNAMED_SPECIES:
+            return
         key = f"{genus.lower()} {species.lower()}"
         if key not in pool:
             pool[key] = {
@@ -194,7 +205,19 @@ def merge_candidates(mash_cands, mash_all, kraken_cands, blast16s_cands, kraken_
     seeds = sorted((e for e in pool.values() if e['key'] in seed_keys), key=_rank)
     fill  = sorted((e for e in pool.values() if e['key'] not in seed_keys), key=_rank)
 
-    return (seeds + fill)[:POOL_CAP]
+    ranked = (seeds + fill)[:POOL_CAP]
+
+    if any(e['key'] in EC_SHIGELLA_KEYS or e['key'].startswith('shigella ') for e in ranked):
+        present = {e['key'] for e in ranked}
+        for name in EC_SHIGELLA:
+            key = name.lower()
+            if key not in present:
+                genus, species = name.split()
+                acc = mash_all[key]['accession'] if key in mash_all else NA
+                _upsert(genus, species, 'ec_shigella', accession=acc)
+                ranked.append(pool[key])
+
+    return ranked
 
 
 # Formatting helpers

@@ -11,6 +11,7 @@ process download_16s_db {
     wget -q https://ftp.ncbi.nlm.nih.gov/blast/db/16S_ribosomal_RNA.tar.gz
     tar -xzf 16S_ribosomal_RNA.tar.gz
     rm 16S_ribosomal_RNA.tar.gz
+    { date -u +%Y-%m-%d; blastdbcmd -db 16S_ribosomal_RNA -info; } > VERSION
     """
 }
 

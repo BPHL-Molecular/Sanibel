@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """sanibel_taxonomy.py — shared taxonomy / contamination primitives."""
 
+import os
 import re
 from collections import namedtuple
+from itertools import combinations
+
+SKANI_MIN_ANI = 95.0
+SKANI_MIN_AF  = 50.0
+
+# skani dist -s default; it also drops aligned fraction <= 15, so a header-only result has two causes.
+SKANI_SCREEN_ANI = 80.0
 
 # Minimum identity/length for a 16S hit to count as a contamination candidate.
 CONTAM_PIDENT = 99.0
@@ -68,6 +76,20 @@ SYNONYMOUS_PAIRS = {
     frozenset({'bacillus',      'paenibacillus'}),
 }
 
+# NCBI's 16S database keeps pre-reclassification genus names
+_RENAMED_GENERA = [
+    ('bacillus', 'cytobacillus', 'peribacillus', 'priestia', 'neobacillus',
+     'heyndrickxia', 'metabacillus', 'lederbergia'),
+    ('clostridium', 'clostridioides'),
+    ('brucella', 'ochrobactrum'),
+    ('burkholderia', 'paraburkholderia', 'caballeronia'),
+    ('pseudomonas', 'stutzerimonas'),
+    ('cutibacterium', 'propionibacterium'),
+    ('lactobacillus', 'lacticaseibacillus', 'lactiplantibacillus', 'limosilactobacillus',
+     'ligilactobacillus', 'levilactobacillus', 'lentilactobacillus', 'latilactobacillus'),
+]
+SYNONYMOUS_PAIRS |= {frozenset(pair) for group in _RENAMED_GENERA for pair in combinations(group, 2)}
+
 
 def genus_of(label):
     if not label:
@@ -82,15 +104,10 @@ def are_synonymous(genus_a, genus_b):
     return frozenset({genus_a.lower(), genus_b.lower()}) in SYNONYMOUS_PAIRS
 
 
-def ranges_overlap(s1, e1, s2, e2):
-    lo1, hi1 = min(s1, e1), max(s1, e1)
-    lo2, hi2 = min(s2, e2), max(s2, e2)
-    return lo1 <= hi2 and lo2 <= hi1
-
 
 # Parsed 16S BLAST hit
 BlastHit = namedtuple(
-    'BlastHit', 'qseqid pident length sstart send bitscore stitle genus species'
+    'BlastHit', 'qseqid pident length bitscore stitle genus species'
 )
 
 
@@ -110,8 +127,6 @@ def iter_blast16s_rows(path):
             try:
                 pident   = float(parts[2])
                 length   = int(parts[3])
-                sstart   = int(parts[8])
-                send     = int(parts[9])
                 bitscore = float(parts[11])
             except (ValueError, IndexError):
                 continue
@@ -119,8 +134,47 @@ def iter_blast16s_rows(path):
             words   = stitle.split()
             genus   = words[0] if words else None
             species = words[1] if len(words) > 1 else None
-            yield BlastHit(parts[0], pident, length, sstart, send, bitscore,
+            yield BlastHit(parts[0], pident, length, bitscore,
                            stitle, genus, species)
+
+
+SkaniRow = namedtuple('SkaniRow', 'ani align_fraction species reference')
+
+
+def skani_rank_key(row):
+    """Rows clearing the AF gate first, then ANI, then AF, then name, so ties are deterministic."""
+    try:
+        af = float(row.align_fraction)
+    except ValueError:
+        af = 0.0
+    return (af < SKANI_MIN_AF, -row.ani, -af, f'{row.species or ""}__{row.reference or ""}')
+
+
+def read_skani_rows(path):
+    rows = []
+    try:
+        fh = open(path)
+    except OSError:
+        return rows
+    with fh:
+        fh.readline()
+        for line in fh:
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) < 5:
+                continue
+            try:
+                ani = float(parts[2])
+            except ValueError:
+                continue
+            name = os.path.basename(parts[0])
+            if name.endswith('.fna'):
+                name = name[:-4]
+            species, _, reference = name.partition('__')
+            if not reference and len(parts) > 5 and parts[5].strip():
+                reference = parts[5].split()[0]
+            rows.append(SkaniRow(ani, parts[4], species or None, reference or None))
+    rows.sort(key=skani_rank_key)
+    return rows
 
 
 def iter_kraken_species_rows(path):
@@ -151,40 +205,19 @@ def extract_contam_candidates(blast16s_tsv_path):
             continue
         if not hit.genus:
             continue
-        rows.append((hit.pident, hit.length, hit.bitscore, hit.genus,
-                     hit.qseqid, hit.sstart, hit.send))
+        rows.append((hit.pident, hit.length, hit.bitscore, hit.genus, hit.qseqid))
 
     rows.sort(key=lambda r: (-r[0], abs(r[1] - 1500), -r[2]))
     candidates = {}
-    for _pi, _ln, _bs, genus, qseqid, sstart, send in rows:
-        if qseqid not in candidates:
-            candidates[qseqid] = (genus, sstart, send)
+    for _pi, _ln, _bs, genus, qseqid in rows:
+        candidates.setdefault(qseqid, genus)
     return candidates
 
 
-def detect_contamination(contam_candidates, self_genus, suppress_synonymous=True):
-    if not self_genus:
-        return 'Not screened'
-    if len(contam_candidates) < 2:
-        return 'None'
-
-    def is_foreign(genus):
-        if genus.lower() == self_genus.lower():
-            return False
-        if suppress_synonymous and are_synonymous(genus, self_genus):
-            return False
-        return True
-
-    contigs = list(contam_candidates.items())
-    for i in range(len(contigs)):
-        qid_a, (genus_a, s_a, e_a) = contigs[i]
-        for j in range(i + 1, len(contigs)):
-            qid_b, (genus_b, s_b, e_b) = contigs[j]
-            if ranges_overlap(s_a, e_a, s_b, e_b):
-                if is_foreign(genus_a):
-                    return f"Possible contamination: {genus_a} detected on contig {qid_a}"
-                if is_foreign(genus_b):
-                    return f"Possible contamination: {genus_b} detected on contig {qid_b}"
+def detect_contamination(contam_candidates, self_genus):
+    for qseqid, genus in contam_candidates.items():
+        if genus.lower() != self_genus.lower() and not are_synonymous(genus, self_genus):
+            return f"Possible contamination: {genus} detected on contig {qseqid}"
     return 'None'
 
 

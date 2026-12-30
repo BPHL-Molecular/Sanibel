@@ -1,12 +1,12 @@
 process bbtools_adapters {
     tag "${meta.id}"
-    publishDir { "${params.output}/${meta.id}/bbtools" }, mode: 'copy'
+    publishDir { "${params.output}/${meta.id}/bbtools" }, mode: 'copy', pattern: '*_adapter_stats.txt'
 
     input:
         tuple val(meta), path(trimmed_reads)
     output:
         tuple val(meta), path("${meta.id}_R{1,2}_adaptertrim.fastq.gz"), emit: reads
-        tuple val(meta), path("${meta.id}_adapter_stats.txt"),           emit: adapter_stats
+        tuple val(meta), path("${meta.id}_adapter_stats.txt")
 
     script:
     def prefix = meta.id
@@ -30,7 +30,7 @@ process bbtools_phix {
         tuple val(meta), path(adaptertrim_reads)
     output:
         tuple val(meta), path("${meta.id}_R{1,2}_clean.fastq.gz"), emit: reads
-        tuple val(meta), path("${meta.id}_phix_stats.txt"),         emit: phix_stats
+        tuple val(meta), path("${meta.id}_phix_stats.txt")
 
     script:
     def prefix = meta.id

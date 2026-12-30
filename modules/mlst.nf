@@ -1,12 +1,13 @@
 process mlst {
     tag "${meta.id}"
-    publishDir { "${params.output}/${meta.id}/mlst" }, mode: 'copy'
+    publishDir { "${params.output}/${meta.id}/mlst" }, mode: 'copy', pattern: '*.mlst'
 
     input:
         tuple val(meta), path(assembly)
         path scheme_map
     output:
         tuple val(meta), path("${meta.id}.mlst"), emit: out
+        tuple val(meta), path("${meta.id}_mlst_cc.txt"), emit: cc
 
     script:
     def prefix  = meta.id
@@ -23,7 +24,7 @@ process mlst {
     fi
 
     if [[ '${genus}' == "Unknown" || "\$allowed" == "none" ]]; then
-        awk -F'\\t' -v OFS='\\t' '{ print \$1, "-", "-" }' auto.tsv > ${prefix}.mlst
+        awk -F'\\t' -v OFS='\\t' '{ print \$1, "not_run", "not_run" }' auto.tsv > ${prefix}.mlst
     elif [[ -z "\$allowed" ]]; then
         mv auto.tsv ${prefix}.mlst
     elif [[ ",\$allowed," == *",\$scheme,"* ]]; then
@@ -37,6 +38,16 @@ process mlst {
             echo "mlst: WARNING '\$forced' is not in the mlst db, keeping auto '\$scheme'" >&2
             mv auto.tsv ${prefix}.mlst
         fi
+    fi
+
+    final_scheme=\$(cut -f2 ${prefix}.mlst | head -n1)
+    final_st=\$(cut -f3 ${prefix}.mlst | head -n1)
+    profiles="\$(dirname "\$(readlink -f "\$(command -v mlst)")")/../db/pubmlst/\${final_scheme}/\${final_scheme}.txt"
+    if ! head -n1 "\$profiles" 2>/dev/null | tr '\\t' '\\n' | grep -qx clonal_complex; then
+        echo "Not applicable" > ${prefix}_mlst_cc.txt
+    else
+        cc=\$(awk -F'\\t' -v st="\$final_st" 'NR == 1 { for (i = 1; i <= NF; i++) if (\$i == "clonal_complex") c = i; next } \$1 == st { print \$c; exit }' "\$profiles")
+        echo "\${cc:-Not assigned}" > ${prefix}_mlst_cc.txt
     fi
     """
 }

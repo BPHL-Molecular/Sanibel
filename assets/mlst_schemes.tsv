@@ -6,6 +6,12 @@ Klebsiella_variicola	klebsiella
 Klebsiella_quasivariicola	klebsiella
 Klebsiella_africana	klebsiella
 Klebsiella_oxytoca	koxytoca
+Klebsiella_michiganensis	koxytoca
+Klebsiella_grimontii	koxytoca
+Klebsiella_pasteurii	koxytoca
+Klebsiella_huaxiensis	koxytoca
+Klebsiella_spallanzanii	koxytoca
+Klebsiella_aerogenes	kaerogenes
 Klebsiella	none
 Enterobacter	ecloacae
 Citrobacter	cfreundii
@@ -25,7 +31,7 @@ Streptococcus_agalactiae	sagalactiae
 Streptococcus	none
 Staphylococcus_aureus	saureus
 Pseudomonas_aeruginosa	paeruginosa
-Vibrio_parahaemolyticus	vparahaemolyticus,vibrio
+Vibrio_parahaemolyticus	vparahaemolyticus
 Listeria_monocytogenes	listeria_2
 Bacillus_anthracis	bcereus
 Bacillus_cereus	bcereus

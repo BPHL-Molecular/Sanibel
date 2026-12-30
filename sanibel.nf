@@ -7,8 +7,6 @@
   Email: bphl-sebioinformatics@flhealth.gov 
 */
 
-nextflow.enable.dsl = 2
-
 include { fastqc }                from './modules/fastqc.nf'
 include { trimmomatic }           from './modules/trimmomatic.nf'
 include { bbtools_adapters }      from './modules/bbtools.nf'
@@ -33,9 +31,6 @@ include { build_candidates }      from './modules/build_candidates.nf'
 include { candidate_references }  from './modules/candidate_references.nf'
 include { skani }                 from './modules/skani.nf'
 include { resolve_ec_shigella }   from './modules/resolve_ec_shigella.nf'
-include { bmgap2_amr }            from './modules/bmgap2_amr.nf'
-include { bmgap2_locusextractor } from './modules/bmgap2_locusextractor.nf'
-include { bmgap2_bmscan }         from './modules/bmgap2_bmscan.nf'
 include { legsta }                from './modules/legsta.nf'
 include { kleborate }             from './modules/kleborate.nf'
 include { shigatyper }            from './modules/shigatyper.nf'
@@ -60,21 +55,17 @@ def inComplex(meta) {
     meta.species == 'Escherichia_coli' || meta.genus == 'Shigella'
 }
 
-def withAssembly(ch, asmCh, prokkaCh) {
-    ch.map  { meta, x -> [ meta.id, meta, x ] }
-      .join(asmCh)
-      .join(prokkaCh)
-      .map  { _id, meta, x, asm, annot -> [ meta, x, asm, annot ] }
-}
-
 workflow {
+    if ( !params.input || !params.output )
+        error "Set input and output in params.yaml, or pass -params-file params.yaml"
+    file(params.kraken_db, checkIfExists: true)
+
     log.info """
     Sanibel — Bacterial WGS Analysis Pipeline
     ==========================================================================
     version     : ${workflow.manifest.version}
     input dir   : ${params.input}
     output dir  : ${params.output}
-    bmgap2 db   : ${params.bmgap2_db}
     kraken db   : ${params.kraken_db}
     ==========================================================================
     """
@@ -82,29 +73,28 @@ workflow {
     // FASTQ Input channel
     ch_reads = channel.fromFilePairs(
         ["${params.input}/*_{1,2}.fastq.gz",
-         "${params.input}/*_R{1,2}_*.fastq.gz"],
+         "${params.input}/*_R{1,2}_*.fastq.gz",
+         "${params.input}/*_R{1,2}.fastq.gz"],
         checkIfExists: false
     )
     .map { id, files ->
-        def clean_id = id.replaceAll(/_S\d+_L\d+$/, '')
+        def illumina = files[0].name ==~ /.*_R[12]_\d+\.fastq\.gz/
+        def clean_id = illumina ? id.replaceAll(/_S\d+(_L\d+)?$/, '') : id
         def meta = [ id: clean_id, single_end: false ]
         [ meta, files ]
     }
-
-    // MLST CC reference tables
-    def mlstTablesDir = "${projectDir}/db/mlst_tables"
-    [
-        [ file("${mlstTablesDir}/hinfluenzae.txt"),
-          "https://raw.githubusercontent.com/tseemann/mlst/master/db/pubmlst/hinfluenzae/hinfluenzae.txt" ]
-    ].each { dst, src ->
-        if ( !dst.exists() ) {
-            log.info "Downloading ${dst.name} from PubMLST..."
-            dst.text = src.toURL().text
-        }
+    .toList()
+    .flatMap { pairs ->
+        def dups = pairs.groupBy { pair -> pair[0].id }.findAll { _id, group -> group.size() > 1 }
+        if ( dups )
+            error "Duplicate sample IDs in ${params.input}, rename or merge these files: " +
+                  dups.collect { id, group -> "${id} (${group.collect { pair -> pair[1].collect { f -> f.name } }.flatten().join(', ')})" }.join('; ')
+        pairs
     }
+    .ifEmpty { error "No FASTQ pairs found in ${params.input}" }
 
-    ch_hinfluenzae_txt = channel.value(file("${mlstTablesDir}/hinfluenzae.txt", checkIfExists: true))
-    ch_mlst_schemes    = channel.value(file("${projectDir}/assets/mlst_schemes.tsv", checkIfExists: true))
+    ch_mlst_schemes        = channel.value(file("${projectDir}/assets/mlst_schemes.tsv", checkIfExists: true))
+    ch_amrfinder_organisms = channel.value(file("${projectDir}/assets/amrfinder_organisms.tsv", checkIfExists: true))
 
     kleborate_presets = file("${projectDir}/assets/kleborate_presets.tsv", checkIfExists: true)
         .readLines()
@@ -122,10 +112,7 @@ workflow {
     multiqc(
         ch_fastqc.report
             .join(ch_fastqc2.report, by: 0)
-            .map { meta, raw_reports, clean_reports ->
-                [meta, (raw_reports instanceof List ? raw_reports : [raw_reports]) +
-                       (clean_reports instanceof List ? clean_reports : [clean_reports])]
-            }
+            .map { meta, raw_reports, clean_reports -> [ meta, raw_reports + clean_reports ] }
     )
 
     // Species ID, assembly and read classification
@@ -164,8 +151,6 @@ workflow {
 
     // Read metrics
     ch_readssum = readssum(ch_clean_enriched)
-
-    ch_amrfinder = amrfinder(ch_assembly_enriched)
 
     // Kraken output with enriched meta
     ch_kraken_enriched = rebind(ch_kraken.out, ch_meta_by_id)
@@ -208,13 +193,14 @@ workflow {
             .map  { _id, asm, refs_dir, emeta -> [ emeta, asm, refs_dir ] }
     )
 
-    // skani-confirmed species drives the species-specific analyses
+    // skani's top hit drives the species-specific analyses; species_confirmed records whether it cleared 95/50
     ch_meta_prov = ch_meta_by_id
-        .join(ch_skani.species.map { meta, f -> [ meta.id, f.text.trim() ] }, remainder: true)
-        .map { id, meta, sp ->
+        .join(ch_skani.species.map   { meta, f -> [ meta.id, f.text.trim() ] }, remainder: true)
+        .join(ch_skani.confirmed.map { meta, f -> [ meta.id, f.text.trim() ] }, remainder: true)
+        .map { id, meta, sp, conf ->
             def species = sp ?: 'Unknown'
             def genus   = sp ? sp.tokenize('_')[0] : 'Unknown'
-            [ id, meta + [ species: species, genus: genus ] ]
+            [ id, meta + [ species: species, genus: genus, species_confirmed: conf == 'yes' ] ]
         }
 
     // ANI cannot separate E. coli from Shigella, so ShigaTyper picks the genus for that complex
@@ -247,20 +233,14 @@ workflow {
     // Annotation and MLST
     ch_prokka     = prokka(ch_assembly_typed)
     ch_mlst       = mlst(ch_assembly_typed, ch_mlst_schemes)
+    ch_amrfinder  = amrfinder(ch_assembly_typed, ch_amrfinder_organisms)
 
-    // PMGA + BMGAP2
+    // PMGA
     ch_pmga = pmga(
         ch_assembly_typed
-            .filter { meta, _a -> meta.genus in ['Neisseria', 'Haemophilus'] }
+            .filter { meta, _a -> meta.species in ['Neisseria_meningitidis', 'Haemophilus_influenzae'] }
             .join(ch_mlst.out, by: 0)
     )
-    ch_bmgap2_amr = bmgap2_amr(ch_mlst.out.join(ch_pmga.files, by: 0))
-
-    ch_asm_by_id    = ch_assembly_typed.map    { meta, a -> [ meta.id, a ] }
-    ch_prokka_by_id = ch_prokka.annotation.map { meta, d -> [ meta.id, d ] }
-
-    ch_bmgap2_le     = bmgap2_locusextractor(withAssembly(ch_bmgap2_amr.out, ch_asm_by_id, ch_prokka_by_id))
-    ch_bmgap2_bmscan = bmgap2_bmscan(withAssembly(ch_bmgap2_le.out, ch_asm_by_id, ch_prokka_by_id))
 
     // Species-specific analyses
     legsta(ch_assembly_typed.filter      { meta, _a -> meta.species == 'Legionella_pneumophila' })
@@ -271,69 +251,69 @@ workflow {
     )
     emm_typing(ch_clean_typed.filter     { meta, _r -> meta.species in ['Streptococcus_pyogenes', 'Streptococcus_dysgalactiae'] })
     seqsero2(ch_clean_typed.filter       { meta, _r -> meta.genus   == 'Salmonella' })
-    plasmidfinder(ch_clean_enriched)
+    ch_plasmidfinder = plasmidfinder(ch_clean_enriched)
     seroba(ch_clean_typed.filter         { meta, _r -> meta.species == 'Streptococcus_pneumoniae' })
     pasty(ch_assembly_typed.filter       { meta, _a -> meta.species == 'Pseudomonas_aeruginosa' })
     kaptive_ab(ch_assembly_typed.filter  { meta, _a -> meta.species == 'Acinetobacter_baumannii' }, 'ab')
     kaptive_vp(ch_assembly_typed.filter  { meta, _a -> meta.species == 'Vibrio_parahaemolyticus' }, 'vp')
     lissero(ch_assembly_typed.filter     { meta, _a -> meta.species == 'Listeria_monocytogenes' })
 
-    ch_optional_barrier =
-        legsta.out.done
-            .mix(kleborate.out.done, shigatyper.out.done, emm_typing.out.done,
-                 seqsero2.out.done, serotypefinder.out.done, plasmidfinder.out.done,
-                 seroba.out.done, pasty.out.done, kaptive_ab.out.done, kaptive_vp.out.done,
-                 lissero.out.done)
-            .map { _id -> 1 }
+    ch_serotypes =
+        legsta.out.result
+            .mix(kleborate.out.result, shigatyper.out.result, emm_typing.out.result,
+                 seqsero2.out.result, serotypefinder.out.result, seroba.out.result,
+                 pasty.out.result, kaptive_ab.out.result, kaptive_vp.out.result,
+                 lissero.out.result)
+            .map { _meta, f -> f }
             .collect()
-            .map { _ids -> true }
-            .ifEmpty(true)
+            .ifEmpty([])
 
     ch_summary = summary_report(
-        ch_optional_barrier,
         ch_reads.map { meta, _files -> meta.id }.collect(),
+        ch_serotypes,
         ch_stats.map { _meta, stats -> stats }.collect().ifEmpty([]),
         ch_readssum.out.map         { _meta, rm   -> rm   }.collect().ifEmpty([]),
         ch_prokka.cds_txt.map       { _meta, ptxt -> ptxt }.collect().ifEmpty([]),
-        ch_mlst.out.map             { _meta, mlst_file -> mlst_file }.collect().ifEmpty([]),
+        ch_mlst.out.mix(ch_mlst.cc).map { _meta, mlst_file -> mlst_file }.collect().ifEmpty([]),
         ch_kraken_enriched.map      { _meta, kr   -> kr   }.collect().ifEmpty([]),
         ch_pmga.out.map             { _meta, pmga_file -> pmga_file }.collect().ifEmpty([]),
-        ch_hinfluenzae_txt,
         ch_skani.result.map         { _meta, f -> f }.collect().ifEmpty([]),
         ch_resolved.resolved.map    { _meta, f -> f }.collect().ifEmpty([]),
         ch_blast_16s.result.map     { _meta, f -> f }.collect().ifEmpty([]),
-        ch_amrfinder.out.map        { _meta, f -> f }.collect().ifEmpty([]),
-        ch_bmgap2_amr.amr.map       { _meta, f -> f }.collect().ifEmpty([]),
-        ch_bmgap2_le.le.map         { _meta, d -> d }.collect().ifEmpty([]),
-        ch_bmgap2_bmscan.bmscan.map { _meta, f -> f }.collect().ifEmpty([])
+        ch_amrfinder.out.map        { _meta, f, org -> [ f, org ] }.collect().ifEmpty([])
     )
 
     // Run-level interactive MultiQC across all samples
     multiqc_global(
-        ch_summary.summary,
         channel.value(workflow.manifest.version),
+        channel.value(file(params.kraken_db).name),
+        ch_16s_db.map { db ->
+            def v = db.resolve('VERSION')
+            v.exists() ? "downloaded ${v.readLines()[0]}" : 'not recorded, delete the 16S DB directory to refresh'
+        },
+        ch_plasmidfinder.db_version.map { f -> f.text.trim() ?: 'not recorded' }.first().ifEmpty('not recorded'),
         channel.value(file("${projectDir}/assets/multiqc_config.yaml",         checkIfExists: true)),
         channel.value(file("${projectDir}/assets/sanibel_pipeline_logo_v2.png", checkIfExists: true)),
         channel.value(file("${projectDir}/assets/sanibel_report.css",           checkIfExists: true)),
         channel.value(file("${projectDir}/nextflow.config",                     checkIfExists: true)),
-        ch_summary.mqc_tables.ifEmpty([])
+        ch_summary.mqc_tables.ifEmpty([]),
+        ch_fastqc.report.map  { _meta, f -> f }.collect().ifEmpty([]),
+        ch_fastqc2.report.map { _meta, f -> f }.collect().ifEmpty([]),
+        ch_quast.report.map   { _meta, f -> f }.collect().ifEmpty([]),
+        ch_prokka.cds_txt.map { _meta, f -> f }.collect().ifEmpty([])
     )
 
-    // An ignored task or an inner join drops a sample without failing the run, so reconcile
     ch_summary.summary
-        .map    { rpt ->
-            def rows = rpt.readLines('UTF-16').drop(1)
-            [ rows.size(), rows.count { row -> row.split('\t')[3] == 'FAIL: no assembly' } ]
-        }
-        .combine(ch_reads.count())
-        .subscribe { reported, unassembled, submitted ->
-            log.info "samples submitted: ${submitted}, reported: ${reported}, " +
-                     "run record: ${params.output}/pipeline_info/"
-            if ( submitted > reported )
-                log.warn "${submitted - reported} sample(s) did not reach sum_report.txt, " +
-                         "see pipeline_info/trace.txt for IGNORED tasks"
+        .subscribe { rpt ->
+            def rows        = rpt.readLines('UTF-16').drop(1).collect { row -> row.split('\t') }
+            def unassembled = rows.count { f -> f[3] == 'FAIL: no assembly' }
+            def no_species  = rows.count { f -> f[1] == 'No data' && f[3] != 'FAIL: no assembly' }
+            log.info "samples reported: ${rows.size()}, run record: ${params.output}/pipeline_info/"
             if ( unassembled )
                 log.warn "${unassembled} sample(s) did not assemble, reported as FAIL: no assembly, " +
                          "see pipeline_info/trace.txt"
+            if ( no_species )
+                log.warn "${no_species} assembled sample(s) have no species ID (species_id_qc No data), " +
+                         "see pipeline_info/trace.txt for IGNORED tasks"
         }
 }

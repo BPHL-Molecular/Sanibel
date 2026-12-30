@@ -36,12 +36,12 @@ module_order:
       name: "FastQC (raw reads)"
       anchor: "fastqc_raw"
       path_filters:
-        - "*/fastqc/*"
+        - "*_original_fastqc.zip"
   - fastqc:
       name: "FastQC (clean reads)"
       anchor: "fastqc_clean"
       path_filters:
-        - "*/fastqc2/*"
+        - "*_clean_fastqc.zip"
 
 remove_sections:
   - "fastqc_raw_fastqc_sequence_counts"
@@ -118,19 +118,20 @@ table_columns_visible:
 table_cond_formatting_rules:
   species_id_qc:
     pass:
-      - s_eq: "PASS"
+      - s_eq: "CONFIRMED"
     warn:
       - s_contains: "REVIEW"
       - s_eq: "No data"
     fail:
       - s_contains: "NO ID"
+      - s_contains: "INCONCLUSIVE"
 
   contamination_flag:
     pass:
       - s_eq: "None"
     warn:
       - s_contains: "Possible contamination"
-      - s_eq: "Not screened"
+      - s_eq: "Species not confirmed"
       - s_eq: "No data"
 
   assembly_qc:
@@ -141,14 +142,10 @@ table_cond_formatting_rules:
     fail:
       - s_contains: "FAIL"
 
-  carbapenemase_family:
+  carbapenemase_target:
     pass:
       - s_eq: "None"
     warn:
       - s_eq: "No data"
     fail:
-      - s_contains: "VIM"
-      - s_contains: "KPC"
-      - s_contains: "IMP"
-      - s_contains: "OXA-48"
-      - s_contains: "NDM"
+      - s_contains: "bla"
