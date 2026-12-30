@@ -18,6 +18,17 @@ from sanibel_taxonomy import (
 
 NO_DATA    = 'No data' # tool did not run, or its output was missing or unreadable
 NOT_FOUND  = 'Not detected' # tool ran and the locus is absent from the assembly
+NOT_APPLICABLE = 'Not applicable' # no module exists for this species
+
+# Mirrors the typing module filters in sanibel.nf
+SEROTYPED_SPECIES = {
+    'Legionella_pneumophila', 'Escherichia_coli', 'Streptococcus_pyogenes',
+    'Streptococcus_dysgalactiae', 'Streptococcus_pneumoniae', 'Pseudomonas_aeruginosa',
+    'Acinetobacter_baumannii', 'Vibrio_parahaemolyticus', 'Listeria_monocytogenes',
+    'Klebsiella_pneumoniae', 'Klebsiella_quasipneumoniae', 'Klebsiella_variicola',
+    'Klebsiella_quasivariicola', 'Klebsiella_africana',
+}
+SEROTYPED_GENERA = {'Shigella', 'Salmonella'}
 
 SP_REVIEW_ANI   = 94.0
 QC_MIN_COVERAGE = 40.0
@@ -102,12 +113,18 @@ def format_clonal_complex(cc):
 
 
 def parse_kraken_report(filepath):
+    best_reads, best = -1, {'percent': NO_DATA, 'species': NO_DATA}
     with open(filepath) as f:
         for line in f:
             parts = line.strip().split('\t')
             if len(parts) >= 6 and parts[3] == 'S':
-                return {'percent': parts[0].strip(), 'species': parts[5].strip()}
-    return {'percent': NO_DATA, 'species': NO_DATA}
+                try:
+                    reads = int(parts[1])
+                except ValueError:
+                    continue
+                if reads > best_reads:
+                    best_reads, best = reads, {'percent': parts[0].strip(), 'species': parts[5].strip()}
+    return best
 
 
 def parse_pmga_prediction(filepath):
@@ -382,7 +399,7 @@ def _parse_kaptive_txt(filepath):
             for row in reader:
                 locus = row.get('Best match locus', '').strip()
                 ktype = row.get('Best match type', '').strip()
-                return locus, ktype
+                return locus, '' if ktype.lower().startswith('unknown') else ktype
     except Exception:
         pass
     return '', ''
@@ -539,7 +556,8 @@ def emit_sanibel_amr_mqc_table(amr_by_sample):
         _mqc_preamble(
             'sanibel_amr', 'Antimicrobial Resistance',
             'Acquired AMR genes and, for species AMRFinderPlus supports, point mutations. '
-            'Stress and virulence elements are excluded.',
+            'Stress and virulence elements are excluded. carbapenemase_target covers VIM, KPC, IMP, NDM '
+            'and the OXA-48 family only, so None does not exclude other carbapenemases.',
             pconfig={'id': 'sanibel_amr_table', 'col1_header': 'Sample',
                      'no_violin': True},
         ),
@@ -618,6 +636,9 @@ def main():
                 if result is not None:
                     serotype = result
                     break
+            if (serotype == NO_DATA and skani_genus
+                    and skani_ID_val not in SEROTYPED_SPECIES and skani_genus not in SEROTYPED_GENERA):
+                serotype = NOT_APPLICABLE
 
         species_id_qc = compute_id_qc(sk, SKANI_MIN_ANI, SKANI_MIN_AF, SP_REVIEW_ANI, SKANI_SCREEN_ANI)
         in_complex = skani_ID_val == 'Escherichia_coli' or skani_genus == 'Shigella'
@@ -632,6 +653,8 @@ def main():
             contamination_flag = detect_contamination(
                 extract_contam_candidates(blast16s_path), skani_genus)
         contaminated = contamination_flag.startswith('Possible contamination')
+        if contaminated and species_id_qc == 'CONFIRMED':
+            species_id_qc = 'REVIEW (mixed sample)'
         assembly_qc = compute_assembly_qc(
             rm['coverage'], asm['num_contigs'], asm['n50'],
             QC_MIN_COVERAGE, QC_WARN_CONTIGS, QC_FAIL_CONTIGS, QC_MIN_N50, contaminated)

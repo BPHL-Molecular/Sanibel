@@ -33,10 +33,11 @@ def parse_mash(assembly_stats):
 
 
 def parse_kraken(kraken_report):
-    for genus, species, _pct, _reads in iter_kraken_species_rows(kraken_report):
-        if genus:
-            return genus, species
-    return None, None
+    rows = [(genus, species, reads) for genus, species, _pct, reads in iter_kraken_species_rows(kraken_report) if genus]
+    if not rows:
+        return None, None
+    genus, species, _reads = max(rows, key=lambda r: r[2])
+    return genus, species
 
 
 def vote(mash, kraken, blast16s_genera):

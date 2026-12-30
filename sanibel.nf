@@ -56,6 +56,10 @@ def inComplex(meta) {
 }
 
 workflow {
+    if ( !params.input || !params.output )
+        error "Set input and output in params.yaml, or pass -params-file params.yaml"
+    file(params.kraken_db, checkIfExists: true)
+
     log.info """
     Sanibel — Bacterial WGS Analysis Pipeline
     ==========================================================================
@@ -69,7 +73,8 @@ workflow {
     // FASTQ Input channel
     ch_reads = channel.fromFilePairs(
         ["${params.input}/*_{1,2}.fastq.gz",
-         "${params.input}/*_R{1,2}_*.fastq.gz"],
+         "${params.input}/*_R{1,2}_*.fastq.gz",
+         "${params.input}/*_R{1,2}.fastq.gz"],
         checkIfExists: false
     )
     .map { id, files ->
@@ -233,7 +238,7 @@ workflow {
     // PMGA
     ch_pmga = pmga(
         ch_assembly_typed
-            .filter { meta, _a -> meta.genus in ['Neisseria', 'Haemophilus'] }
+            .filter { meta, _a -> meta.species in ['Neisseria_meningitidis', 'Haemophilus_influenzae'] }
             .join(ch_mlst.out, by: 0)
     )
 

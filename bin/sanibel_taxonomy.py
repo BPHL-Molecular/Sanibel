@@ -4,6 +4,7 @@
 import os
 import re
 from collections import namedtuple
+from itertools import combinations
 
 SKANI_MIN_ANI = 95.0
 SKANI_MIN_AF  = 50.0
@@ -75,6 +76,20 @@ SYNONYMOUS_PAIRS = {
     frozenset({'bacillus',      'paenibacillus'}),
 }
 
+# NCBI's 16S database keeps pre-reclassification genus names
+_RENAMED_GENERA = [
+    ('bacillus', 'cytobacillus', 'peribacillus', 'priestia', 'neobacillus',
+     'heyndrickxia', 'metabacillus', 'lederbergia'),
+    ('clostridium', 'clostridioides'),
+    ('brucella', 'ochrobactrum'),
+    ('burkholderia', 'paraburkholderia', 'caballeronia'),
+    ('pseudomonas', 'stutzerimonas'),
+    ('cutibacterium', 'propionibacterium'),
+    ('lactobacillus', 'lacticaseibacillus', 'lactiplantibacillus', 'limosilactobacillus',
+     'ligilactobacillus', 'levilactobacillus', 'lentilactobacillus', 'latilactobacillus'),
+]
+SYNONYMOUS_PAIRS |= {frozenset(pair) for group in _RENAMED_GENERA for pair in combinations(group, 2)}
+
 
 def genus_of(label):
     if not label:
@@ -126,6 +141,15 @@ def iter_blast16s_rows(path):
 SkaniRow = namedtuple('SkaniRow', 'ani align_fraction species reference')
 
 
+def skani_rank_key(row):
+    """Rows clearing the AF gate first, then ANI, then AF, then name, so ties are deterministic."""
+    try:
+        af = float(row.align_fraction)
+    except ValueError:
+        af = 0.0
+    return (af < SKANI_MIN_AF, -row.ani, -af, f'{row.species or ""}__{row.reference or ""}')
+
+
 def read_skani_rows(path):
     rows = []
     try:
@@ -149,7 +173,7 @@ def read_skani_rows(path):
             if not reference and len(parts) > 5 and parts[5].strip():
                 reference = parts[5].split()[0]
             rows.append(SkaniRow(ani, parts[4], species or None, reference or None))
-    rows.sort(key=lambda r: r.ani, reverse=True)
+    rows.sort(key=skani_rank_key)
     return rows
 
 
